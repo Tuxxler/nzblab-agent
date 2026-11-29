@@ -219,7 +219,12 @@ main.wrap { padding-top: 24px; padding-bottom: 40px; }
 /* Heute */
 .feed-card { min-height: 470px; }
 .sum { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-bottom: 14px; }
-.sum div { padding: 9px 6px 8px; border-radius: 12px; background: var(--track); text-align: center; min-width: 0; }
+.sum .tile { padding: 9px 6px 8px; border-radius: 12px; background: var(--track); text-align: center; min-width: 0; border: 1px solid transparent;
+  cursor: pointer; transition: background .15s, border-color .15s; }
+.sum .tile:hover:not(:disabled) { border-color: var(--line-2); }
+.sum .tile:disabled { cursor: default; }
+.sum .tile.on { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.sum .tile.on span { color: var(--text); font-weight: 650; }
 .sum b { display: block; font-size: 20px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; color: var(--text-2); }
 .sum b.zero { color: var(--faint); }
 .sum span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -250,6 +255,9 @@ main.wrap { padding-top: 24px; padding-bottom: 40px; }
 .missing summary::after { content: "Details"; margin-left: auto; color: var(--accent-ink); font-weight: 600; }
 .missing[open] summary::after { content: "Schliessen"; }
 .missing ul { margin: 8px 0 0; padding-left: 22px; line-height: 1.6; }
+.explain { font-size: 12.5px; color: var(--muted); margin: 0 0 8px; line-height: 1.5; }
+.opt { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.opt + .opt { margin-top: 4px; }
 
 /* Platten */
 .dk { display: grid; grid-template-columns: minmax(150px, 1.25fr) minmax(90px, .7fr) minmax(200px, 2fr) minmax(130px, 1fr); align-items: center;
@@ -377,6 +385,8 @@ main.wrap { padding-top: 24px; padding-bottom: 40px; }
 @media (max-width: 600px) { .cfgwarn { margin: 10px 14px 0; } }
 /* ab 1.20.2: schmale Handys (320/360 px): Name des NAS bleibt lesbar, Fingerabdruck und lange Texte brechen um */
 code { overflow-wrap: anywhere; }
+/* ab 1.20.5: Fingerabdruck (95 Zeichen ohne Leerzeichen) darf umbrechen, sonst zu breit bei 360 px */
+code.fp { white-space: normal; word-break: break-all; user-select: all; display: inline-block; max-width: 100%; }
 @media (max-width: 480px) { .topbar .wrap { gap: 6px; } .stamp { display: none; } .brand { flex: 1 1 auto; } .brand-txt b { min-width: 4ch; } }
 .safe { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-size: 12.5px; color: var(--muted); }
 .safe .ic { width: 15px; height: 15px; }
@@ -515,6 +525,8 @@ code { overflow-wrap: anywhere; }
         </div>
         <div class="sum" id="sum"></div>
         <div class="chips" id="chips" role="group" aria-label="Filter"></div>
+        <p class="explain" id="explain" hidden></p>
+        <div class="note" id="dlNote" hidden></div>
         <div class="feed-scroll"><div class="feed" id="feed"><div class="note">Lade …</div></div></div>
         <div id="missing"></div>
       </section>
@@ -607,12 +619,25 @@ let timer = null, histTimer = null, todayTimer = null;
 
 const FILTERS = [["all", "Alles"], ["problems", "Probleme"], ["download", "Downloads"], ["unraid", "Unraid"], ["docker", "Container"], ["system", "System"]];
 const SYSTEM_KINDS = ["syslog", "heat", "array", "disk", "lan", "net", "prices"];
-const SOURCE_HINT = {
-  unraid: ["Unraid-Meldungen", "Pfad /tmp/notifications → /host/notifications (nur lesen) ergänzen"],
-  downloads: ["Downloads", "SABnzbd-Verlauf in appdata nicht gefunden (braucht /host/mnt/user)"],
-  docker: ["Container", "Pfad /var/lib/docker/containers → /host/docker/containers ergänzen"],
-  syslog: ["Systemprotokoll", "Pfad /var/log → /host/log (nur lesen) ergänzen"],
-};
+// ab 1.20.5: dieselbe Einordnung wie die App (HeuteEinordnung) und /api/today «summary»: Probleme = Fehler + fehlgeschlagene Downloads
+// + Warnungen. «Neues Gerät im Heimnetz» und in Unraid schon gelesene Warn-Meldungen sind Hinweise, keine Probleme.
+function grade(e) {
+  if (e.level === "err") return "error";
+  if (e.level !== "warn") return "info";
+  if (e.kind === "lan" || (e.kind === "unraid" && !e.unread)) return "notice";
+  return "warning";
+}
+const isProblem = e => { const g = grade(e); return g === "error" || g === "warning"; };
+// Zahl-Kacheln: Antippen filtert die Liste genau auf diese Einträge (Zahl = Länge der Liste), nochmals antippen = «Alles»
+const TILES = [
+  ["loaded", "Downloads", "ok", e => e.kind === "download" && grade(e) !== "error"],
+  ["failed", "Fehlgeschl.", "err", e => e.kind === "download" && grade(e) === "error"],
+  ["errors", "Fehler", "err", e => e.kind !== "download" && grade(e) === "error"],
+  ["warnings", "Warnungen", "warn", e => grade(e) === "warning"],
+  ["unread", "Ungelesen", "warn", e => !!e.unread],
+];
+const TILE_TITLE = { loaded: "Heruntergeladen", failed: "Fehlgeschlagene Downloads", errors: "Fehler", warnings: "Offene Warnungen", unread: "Ungelesene Meldungen" };
+const EMPTY_TEXT = { problems: "Keine Probleme", failed: "Keine Fehler", errors: "Keine Fehler", warnings: "Keine Warnungen", unread: "Nichts Ungelesenes" };
 
 /* ------------------------------------------------------------------ Symbole (eigene Linien-Icons) */
 const ICON = {
@@ -956,29 +981,85 @@ $("range").addEventListener("click", e => {
 
 /* ------------------------------------------------------------------ Heute auf dem NAS */
 const KIND_ICON = { unraid: "bell", download: "download", docker: "box", syslog: "file", heat: "flame", array: "hdd", disk: "hdd", lan: "wifi", net: "gauge", prices: "tag" };
-const matchFilter = (e, f) => f === "all" || (f === "problems" ? e.level !== "info" : f === "system" ? SYSTEM_KINDS.includes(e.kind) : e.kind === f);
+function matchFilter(e, f) {
+  if (f === "all") return true;
+  if (f === "problems") return isProblem(e);
+  if (f === "system") return SYSTEM_KINDS.includes(e.kind);
+  const tile = TILES.find(t => t[0] === f);
+  return tile ? tile[3](e) : e.kind === f;
+}
+// Unraid erkennt die Seite an den Unraid-Meldungen (/host/notifications) oder am Unraid-Array
+const isUnraid = () => S.today?.sources?.unraid === true || S.info?.array === true;
+// Hinweise unter der Liste: «fehlt» = Quelle, die du nutzt, aber der Agent nicht sieht; «freiwillig» = optionale Quelle, mit genauem Grund.
+// Nie «nicht verbunden» für Quellen, die du gar nicht nutzt (z. B. Downloads ohne SABnzbd, Unraid-Meldungen auf Synology).
+function sourceHints(T) {
+  const r = T.source_reasons || {}, unraid = isUnraid(), fehlt = [], frei = [];
+  if (r.unraid && r.unraid !== true && S.info?.array === true)
+    fehlt.push(["Unraid-Meldungen", "Pfad /tmp/notifications → /host/notifications (nur lesen) ergänzen."]);
+  if (r.downloads === "not_found")
+    fehlt.push(["Downloads", unraid ? "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Pfad /mnt/user → /host/mnt/user (nur lesen)."
+      : "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Ordner mit den Container-Daten als /host/mnt/user (nur lesen)."]);
+  if (r.docker === "empty")
+    fehlt.push(["Container", "Der Ordner /host/docker/containers ist leer. Meist ist die Hostseite falsch: Sie muss /var/lib/docker/containers sein."]);
+  if (r.docker === "no_path")
+    frei.push("Container (freiwillig): Pfad /var/lib/docker/containers → /host/docker/containers (nur lesen) ergänzen. Dazu braucht es PUID=0.");
+  else if (r.docker === "unreadable")
+    frei.push("Container (freiwillig): Die Container-Daten darf nur root lesen. Ohne PUID=0 sieht der Agent keine Abstürze und Neustarts.");
+  const LOG = {
+    off: unraid ? "Systemprotokoll (freiwillig): Der Schalter ist aus. In der erweiterten Ansicht der Vorlage «Log excerpts» auf 1 stellen. Dazu braucht es den Pfad /var/log → /host/log (nur lesen)."
+      : "Systemprotokoll (freiwillig): Der Schalter ist aus. Beim Agenten die Variable NZBLAB_LOGS=1 setzen. Dazu braucht es /var/log als /host/log (nur lesen).",
+    no_path: unraid ? "Systemprotokoll (freiwillig): «Log excerpts» ist an, aber der Pfad /var/log → /host/log (nur lesen) fehlt."
+      : "Systemprotokoll (freiwillig): NZBLAB_LOGS=1 ist gesetzt, aber /var/log als /host/log (nur lesen) fehlt.",
+    no_file: "Systemprotokoll (freiwillig): Log-Auszüge sind an, aber in /host/log liegt weder «syslog» noch «messages». Die Hostseite des Pfads muss /var/log sein.",
+    unreadable: "Systemprotokoll (freiwillig): Die Datei darf nur root lesen. Entweder PUID=0 setzen oder die Datei für die Gruppe des Agenten lesbar machen. PUID=0 gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur.",
+  };
+  if (LOG[r.syslog]) frei.push(LOG[r.syslog]);
+  else if (!r.syslog && T.sources && T.sources.syslog === false) frei.push(LOG.off);
+  if (r.hostname === "dir") frei.push("Name des NAS: Statt der Datei ist ein leerer Ordner eingebunden. Beim Pfad «Host name file» muss die Hostseite /etc/hostname sein.");
+  else if (r.hostname === "missing") frei.push("Name des NAS (freiwillig): Pfad «Host name file» mit Hostseite /etc/hostname (nur lesen) ergänzen, sonst steht hier die Container-Kennung.");
+  else if (r.hostname === "invalid") frei.push("Name des NAS: In der Datei steht kein gültiger Name. Beim Pfad «Host name file» muss die Hostseite /etc/hostname sein.");
+  return { fehlt, frei };
+}
 function renderToday() {
   const T = S.today; if (!T) return;
-  const s = T.summary;
-  const box = (n, label, cls) => `<div title="${esc(label)}"><b class="${n ? cls : "zero"}">${n}</b><span>${label}</span></div>`;
-  $("sum").innerHTML = box(s.downloads, "Downloads", "ok") + box(s.failed, "Fehlgeschl.", "err") + box(s.errors, "Fehler", "err") +
-    box(s.warnings, "Warnungen", "warn") + box(s.unread, "Ungelesen", "warn");
-  $("chips").innerHTML = FILTERS.map(([k, l]) => {
-    const c = T.items.filter(e => matchFilter(e, k)).length;
+  const items = T.items || [];
+  if (S.filter === "unraid" && !isUnraid()) S.filter = "all";
+  $("sum").innerHTML = TILES.map(([k, label, cls, fn]) => {
+    const n = items.filter(fn).length, on = S.filter === k;
+    return `<button type="button" class="tile ${on ? "on" : ""}" data-t="${k}" aria-pressed="${on}" ${n || on ? "" : "disabled"} title="${esc(TILE_TITLE[k])}">` +
+      `<b class="${n ? cls : "zero"}">${n}</b><span>${label}</span></button>`;
+  }).join("");
+  // «Unraid» gibt es nur bei Unraid
+  $("chips").innerHTML = FILTERS.filter(([k]) => k !== "unraid" || isUnraid()).map(([k, l]) => {
+    const c = items.filter(e => matchFilter(e, k)).length;
     return `<button class="chip ${S.filter === k ? "on" : ""}" data-f="${k}" aria-pressed="${S.filter === k}">${l}<span class="n">${c}</span></button>`;
   }).join("");
-  const list = T.items.filter(e => matchFilter(e, S.filter));
+  const ex = $("explain");
+  ex.hidden = !(S.filter === "problems" || S.filter === "warnings");
+  ex.textContent = isUnraid() ? "Probleme = Fehler, fehlgeschlagene Downloads und offene Warnungen. Gelesene Unraid-Meldungen und «Neues Gerät im Heimnetz» zählen nicht dazu, sie stehen unter «Alles»."
+    : "Probleme = Fehler, fehlgeschlagene Downloads und Warnungen. «Neues Gerät im Heimnetz» zählt nicht dazu, es steht unter «Alles».";
+  // Der Agent zählt Downloads ohne Grenze, die Liste zeigt höchstens die neuesten 200: ehrlich sagen, wenn es mehr sind
+  const s = T.summary || {}, shownDl = items.filter(e => e.kind === "download").length, allDl = (s.downloads || 0) + (s.failed || 0);
+  const dn = $("dlNote");
+  dn.hidden = !(allDl > shownDl);
+  dn.textContent = allDl > shownDl ? `Die Liste zeigt die neuesten ${shownDl} von ${allDl} Downloads.` : "";
+  const list = items.filter(e => matchFilter(e, S.filter));
   $("feed").innerHTML = list.length ? list.map(e => {
-    const lv = e.level === "err" ? "err" : e.level === "warn" ? "warn" : e.kind === "download" ? "ok" : "";
+    const g = grade(e), lv = g === "error" ? "err" : g === "warning" ? "warn" : e.kind === "download" ? "ok" : "";
     return `<div class="ev"><span class="bub ${lv}">${ic(KIND_ICON[e.kind] || "info")}</span>
       <div><div class="t">${esc(e.title)}${e.unread ? '<span class="tag acc new">neu</span>' : ""}</div>${e.text ? `<div class="x" title="${esc(e.text)}">${esc(e.text)}</div>` : ""}</div>
       <time datetime="${new Date(e.t * 1000).toISOString()}" title="${esc(new Date(e.t * 1000).toLocaleString("de-CH"))}">${esc(ago(e.t))}<span>${hm(e.t)}</span></time></div>`;
-  }).join("") : empty("check", S.filter === "problems" ? "Keine Probleme" : "Nichts Neues", "In den letzten 24 Stunden ist hier nichts passiert.");
-  const miss = Object.entries(T.sources || {}).filter(([, ok]) => !ok).map(([k]) => SOURCE_HINT[k]).filter(Boolean);
-  $("missing").innerHTML = miss.length ? `<details class="missing"><summary>${ic("info")}<span>${miss.length === 1 ? "1 Quelle nicht verbunden" : miss.length + " Quellen nicht verbunden"}: ${esc(miss.map(m => m[0]).join(", "))}</span></summary>
-    <ul>${miss.map(m => `<li><b>${esc(m[0])}:</b> ${esc(m[1])}</li>`).join("")}</ul></details>` : "";
+  }).join("") : empty("check", EMPTY_TEXT[S.filter] || "Nichts Neues", "In den letzten 24 Stunden ist hier nichts passiert.");
+  const { fehlt, frei } = sourceHints(T);
+  $("missing").innerHTML = (fehlt.length ? `<details class="missing"><summary>${ic("info")}<span>Noch nicht dabei: ${esc(fehlt.map(m => m[0]).join(", "))}</span></summary>
+    <ul>${fehlt.map(m => `<li><b>${esc(m[0])}:</b> ${esc(m[1])}</li>`).join("")}</ul></details>` : "") +
+    frei.map(t => `<p class="opt">${esc(t)}</p>`).join("");
 }
 $("chips").addEventListener("click", e => { const b = e.target.closest("[data-f]"); if (b) { S.filter = b.dataset.f; renderToday(); } });
+$("sum").addEventListener("click", e => {
+  const b = e.target.closest("[data-t]"); if (!b || b.disabled) return;
+  S.filter = S.filter === b.dataset.t ? "all" : b.dataset.t; renderToday();
+});
 
 /* ------------------------------------------------------------------ Platten */
 function diskLabel(d) { return d.slot === 0 || d.slot === 29 ? "Parität" : "Platte " + d.slot; }
@@ -1195,7 +1276,7 @@ function renderSys() {
     ["Verschlüsselung", i.tls ? (i.secure ? "HTTPS (diese Seite)" : "HTTPS verfügbar") + (i.http ? ", Klartext noch an" : ", nur HTTPS") : "keine (HTTPS fehlt)", i.tls && i.secure ? "ok" : "warn"],
     ["Dienst-Schlüssel", !i.keys ? "–" : i.keys.mode === "off" ? "gesperrt (DISCOVER_KEYS=0)" : i.keys.mode === "always" ? "immer offen" : i.keys.open ? "offen, noch " + Math.max(1, Math.round(i.keys.seconds_left / 60)) + " Min." : (i.keys.issued ? "gesperrt (Datei keys-unlock im Ordner /config anlegen)" : "gesperrt (Container neu starten oder Datei keys-unlock anlegen)"), i.keys && i.keys.mode === "window" && !i.keys.open ? "ok" : ""],
   ].map(([k, v, c]) => `<div class="kv"><span>${k}</span><span class="${c || ""}">${esc(v)}</span></div>`).join("") +
-    (i.tls && i.fingerprint ? `<div class="note" style="margin-top:8px">Fingerabdruck (SHA-256) des Zertifikats, in der App beim ersten Verbinden vergleichen:<br><code style="word-break:break-all;user-select:all">${esc(i.fingerprint)}</code></div>` : "") + "</div></div>";
+    (i.tls && i.fingerprint ? `<div class="note" style="margin-top:8px">Fingerabdruck (SHA-256) des Zertifikats, in der App beim ersten Verbinden vergleichen:<br><code class="fp">${esc(i.fingerprint)}</code></div>` : "") + "</div></div>";
   $("sys").innerHTML = html;
 }
 

@@ -426,6 +426,12 @@ license. Full text: [`LICENSE`](LICENSE).
 
 Funktionen und Korrekturen nach Agent-Version.
 
+### Ab 1.20.5: «Heute» wie in der App, klare Hinweise
+- **Gleiche Zahlen wie die App:** Probleme = Fehler + fehlgeschlagene Downloads + offene Warnungen. «Neues Gerät im Heimnetz» und in Unraid schon gelesene Meldungen sind Hinweise, keine Probleme. `/api/today` → `summary` hat dazu `problems` und `notices`; `warnings` zählt nur noch offene Warnungen.
+- **Browser-Seite:** Die Zahl-Kacheln filtern die Liste (nochmals antippen = Alles), Kacheln mit 0 sind nicht wählbar, unter «Probleme» und «Warnungen» steht, was zählt.
+- **Ehrliche Hinweise:** `/api/today` → `source_reasons` nennt je Quelle `true` oder den Grund: Systemprotokoll `off` / `no_path` / `no_file` / `unreadable` (Datei nur für root lesbar: PUID=0 setzen, das gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur, oder die Datei für die Gruppe des Agenten lesbar machen), Container `no_path` / `empty` (Hostseite falsch) / `unreadable` (braucht PUID=0), Downloads `not_found` (SABnzbd da, Verlauf fehlt) / `unused`, Name des NAS `missing` / `dir` / `invalid`. `sources` bleibt Ja/Nein wie bisher (`docker` ist `false`, wenn der Ordner fehlt oder leer ist; `docker` und `syslog` bleiben bei `unreadable` `true` wie bis 1.20.4, damit ältere Apps keinen Pfad verlangen, der schon da ist). `/api/info` → `hostname_file`.
+- **Synology und Co.:** «Heute» liest ohne `syslog` die Datei `messages` (auch mit ISO-Zeit), geschwärzt wie bisher.
+
 ### Ab 1.20.4: Härtung
 - **Verbindungen:** offene Verbindungen werden je Absender gezählt wie bei den Bremsen (IPv6 je /64, nicht je Adresse); 8 Plätze bleiben für 127.0.0.1/::1 (Docker-Gesundheitsprüfung) frei, andere Absender werden früher abgewiesen.
 - **Langsame Anfragen:** Anfragezeile und alle Kopfzeilen müssen insgesamt innerhalb von 15 Sekunden eintreffen (nicht je Lesevorgang), sonst wird die Verbindung geschlossen.

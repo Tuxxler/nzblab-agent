@@ -416,6 +416,12 @@ Full text: [`LICENSE`](LICENSE).
 
 Features and fixes by agent version.
 
+### From 1.20.5: 'Today' like in the app, clear hints
+- **Same numbers as the app:** problems = errors + failed downloads + open warnings. "New device in the home network" and Unraid notifications you already read are notices, not problems. `/api/today` → `summary` adds `problems` and `notices`; `warnings` only counts open warnings.
+- **Browser page:** the count tiles filter the list (tap again = all), tiles with 0 cannot be selected, "Problems" and "Warnings" explain what counts.
+- **Honest hints:** `/api/today` → `source_reasons` gives `true` or the reason per source: system log `off` / `no_path` / `no_file` / `unreadable` (file only readable by root: set PUID=0, which gives the container more rights although the agent still only reads, or make the file readable for the agent's group), containers `no_path` / `empty` (wrong host path) / `unreadable` (needs PUID=0), downloads `not_found` (SABnzbd present, history missing) / `unused`, NAS name `missing` / `dir` / `invalid`. `sources` stays yes/no as before (`docker` is `false` when the folder is missing or empty; `docker` and `syslog` stay `true` for `unreadable`, as up to 1.20.4, so older apps do not ask for a path that is already there). `/api/info` → `hostname_file`.
+- **Synology and others:** 'Today' reads `messages` when there is no `syslog` (ISO timestamps too), redacted as before.
+
 ### From 1.20.4: hardening
 - **Connections:** open connections are counted per sender as the rate limits do (IPv6 per /64, not per address); 8 slots are kept for 127.0.0.1/::1 (Docker health check), other senders are refused earlier.
 - **Slow requests:** the request line and all headers must arrive within 15 seconds in total (not per read), otherwise the connection is closed.

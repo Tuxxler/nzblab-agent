@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.4"
+VERSION = "1.20.5"
 
 
 def env_num(name, default, kind=int):
@@ -243,14 +243,32 @@ CRASH_MAX_BYTES = 64000
 HOST_HOSTNAME_FILE = os.environ.get("HOST_HOSTNAME_FILE", "/host/etc/hostname")
 
 
+def _hostname_from_file(path=None):
+    """Gültiger Name aus der eingebundenen Datei, sonst «» (Buchstaben, Ziffern, Punkt, Bindestrich)."""
+    path = path or HOST_HOSTNAME_FILE
+    if not os.path.isfile(path):
+        return ""
+    name = (read_head(path, 256) or "").strip().splitlines()[0:1]
+    name = name[0].strip() if name else ""
+    return name if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name) else ""
+
+
 def nas_hostname():
     """Ab 1.20.2: Name des NAS statt der Container-Kennung (im Bridge-Netz ist gethostname() die Container-ID). Quelle: eingebundene
     Datei /host/etc/hostname (nur lesen), sonst der Name des Containers wie bisher. Nur gültige Namen (Buchstaben, Ziffern, Punkt, Bindestrich)."""
-    name = (read_head(HOST_HOSTNAME_FILE, 256) or "").strip().splitlines()[0:1]
-    name = name[0].strip() if name else ""
-    if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name):
-        return name
-    return socket.gethostname()
+    return _hostname_from_file() or socket.gethostname()
+
+
+def hostname_state(path=None):
+    """Ab 1.20.5 (Tester-Feedback): Zustand der Datei mit dem Namen des NAS, damit Browser-Seite und App sagen können, was fehlt.
+    True = Name gelesen; «dir» = statt der Datei ist ein Ordner eingebunden (Docker legt einen leeren Ordner an, wenn die Hostseite
+    falsch ist, z. B. /host/etc/hostname statt /etc/hostname); «missing» = nicht eingebunden; «invalid» = Datei ohne gültigen Namen."""
+    path = path or HOST_HOSTNAME_FILE
+    if os.path.isdir(path):
+        return "dir"
+    if not os.path.exists(path):
+        return "missing"
+    return True if _hostname_from_file(path) else "invalid"
 
 
 def read(path, default=None):
@@ -4425,17 +4443,19 @@ class Today:
         self.notify_dir = notify_dir or NOTIFY_DIR
         self.log_dir = log_dir or LOG_DIR
         self.docker_dir = docker_dir or os.environ.get("DOCKER_DIR", "/host/docker/containers")
-        self._sab = (0, None)
+        self._sab = (0, None, False)
+
+    def _sab_bases(self):
+        # ab 1.20.2: auch Synology («docker») und TrueNAS («apps»), wie die Dienste-Suche (Discover.roots)
+        return [f"{self.root}/{b}" for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
 
     def sab_db(self):
         # Pfad einmal pro Stunde suchen (binhex, linuxserver und Co. legen ihn verschieden ab)
-        t, path = self._sab
+        t, path, _seen = self._sab
         if time.time() - t < 3600:
             return path
         path = None
-        # ab 1.20.2: auch Synology («docker») und TrueNAS («apps»), wie die Dienste-Suche (Discover.roots)
-        bases = [f"{self.root}/{b}" for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
-        for base in bases:
+        for base in self._sab_bases():
             for pat in ("*sab*/admin/history1.db", "*sab*/*/admin/history1.db", "*sab*/*/*/admin/history1.db"):
                 hits = glob.glob(f"{base}/{pat}", recursive=False)
                 if hits:
@@ -4443,12 +4463,121 @@ class Today:
                     break
             if path:
                 break
-        self._sab = (time.time(), path)
+        self._sab = (time.time(), path, path is not None or self._sab_seen())
         return path
 
-    def sources(self):
-        return {"unraid": os.path.isdir(self.notify_dir), "downloads": self.sab_db() is not None,
-                "docker": os.path.isdir(self.docker_dir), "syslog": LOGS_ON and os.path.isfile(f"{self.log_dir}/syslog")}
+    def _sab_seen(self):
+        """Ab 1.20.5: Gibt es SABnzbd auf dem NAS überhaupt (Ordner in appdata oder ein Container mit «sabnzbd» im Image oder Namen)?
+        Nur dann ist ein fehlender Verlauf ein Hinweis wert; sonst wäre «Downloads nicht verbunden» nur Lärm. Liest aus den
+        Container-Dateien nur Image und Name, behält nichts davon (nur das Ja/Nein)."""
+        for base in self._sab_bases():
+            if glob.glob(f"{base}/*[sS][aA][bB][nN][zZ][bB][dD]*"):
+                return True
+        try:
+            names = sorted(os.listdir(self.docker_dir))[:200]
+        except OSError:
+            return False
+        for n in names:
+            raw = read_head(os.path.join(self.docker_dir, n, "config.v2.json"), 262144) or ""
+            try:
+                j = json.loads(raw) if raw else {}
+            except (ValueError, RecursionError):     # Audit 1.20.5: tief verschachteltes JSON darf «Heute» nicht abbrechen
+                continue
+            cfg = j.get("Config") if isinstance(j, dict) else None
+            img = str(cfg.get("Image") or "") if isinstance(cfg, dict) else ""
+            if "sabnzbd" in img.lower() or "sabnzbd" in str(j.get("Name") or "").lower():
+                return True
+        return False
+
+    def downloads_state(self):
+        """True = Verlauf von SABnzbd gefunden; «not_found» = SABnzbd ist da, der Verlauf aber nicht lesbar (meist fehlt /host/mnt/user);
+        «unused» = kein SABnzbd gesehen (dann kein Hinweis)."""
+        if self.sab_db():
+            return True
+        return "not_found" if self._sab[2] else "unused"
+
+    def docker_state(self):
+        """Ab 1.20.5: True nur, wenn im Ordner Container-Daten liegen, die der Agent lesen kann. «no_path» = nicht eingebunden;
+        «empty» = leerer Ordner (Hostseite meist falsch: Docker legt dann einen leeren Ordner an, richtig ist /var/lib/docker/containers);
+        «unreadable» = Dateien da, aber nur für root lesbar (Agent läuft mit PUID ohne root)."""
+        d = self.docker_dir
+        if not os.path.isdir(d):
+            return "no_path"
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return "unreadable"
+        seen = False
+        for n in sorted(names)[:20]:
+            p = os.path.join(d, n, "config.v2.json")
+            if not os.path.isfile(p):
+                continue
+            seen = True
+            try:
+                with open(p, "rb") as f:
+                    f.read(1)
+                return True
+            except OSError:
+                continue
+        return "unreadable" if seen else "empty"
+
+    def syslog_path(self):
+        """Systemprotokoll: «syslog» (Unraid, Debian), sonst «messages» (Synology, RHEL & Co.); None = keins."""
+        for name in ("syslog", "messages"):
+            p = os.path.join(self.log_dir, name)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def syslog_state(self):
+        """Ab 1.20.5: True = an und lesbar; «off» = Schalter NZBLAB_LOGS aus; «no_path» = /host/log fehlt;
+        «no_file» = Ordner da, aber weder syslog noch messages darin (Hostseite prüfen: /var/log); «unreadable» = Datei da, aber
+        nur für root lesbar (Agent läuft mit PUID ohne root, z. B. Synology /var/log/messages, TrueNAS /var/log/syslog; VM-Test 1.20.5).
+        Prüft wie docker_state nur 1 Byte, behält keinen Inhalt."""
+        if not LOGS_ON:
+            return "off"
+        if not os.path.isdir(self.log_dir):
+            return "no_path"
+        p = self.syslog_path()
+        if not p:
+            return "no_file"
+        try:
+            with open(p, "rb") as f:
+                f.read(1)
+            return True
+        except OSError:
+            return "unreadable"
+
+    def source_states(self):
+        """Ab 1.20.5: Zustand je Quelle mit Grund (True oder Text). Steht in /api/today unter «source_reasons»; «sources» bleibt
+        wie bisher nur Ja/Nein (ältere Apps lesen jeden Schlüssel dort als Ja/Nein)."""
+        return {"unraid": True if os.path.isdir(self.notify_dir) else "no_path", "downloads": self.downloads_state(),
+                "docker": self.docker_state(), "syslog": self.syslog_state(), "hostname": hostname_state()}
+
+    def sources(self, states=None):
+        st = states or self.source_states()
+        out = {k: st[k] is True for k in ("unraid", "downloads", "docker", "syslog")}
+        # Audit 1.20.5: ältere Apps sagen bei docker=false «Pfad ergänzen». Bei «unreadable» ist der Pfad aber da (nur PUID fehlt):
+        # dort wie bis 1.20.4 true lassen, damit kein falscher Hinweis kommt; den genauen Grund nennt «source_reasons».
+        out["docker"] = st["docker"] is True or st["docker"] == "unreadable"
+        # Gleich beim Systemprotokoll: Schalter an, Pfad und Datei da, nur Leserechte fehlen → true wie bis 1.20.4 (dort zählte nur, ob
+        # die Datei da ist). false liesse ältere Apps «Schalter/Pfad ergänzen» sagen, obwohl beides stimmt; der Grund steht in source_reasons.
+        out["syslog"] = st["syslog"] is True or st["syslog"] == "unreadable"
+        return out
+
+    @staticmethod
+    def grade(e):
+        """Ab 1.20.5: EINE Einordnung wie die App (HeuteEinordnung.stufe): «error» = Stufe err; «notice» = Stufe warn, aber keine
+        Störung (neues Gerät im Heimnetz, in Unraid schon gelesene Warn-Meldung); «warning» = übrige Stufe warn; sonst «info»
+        (Download fertig, Platte angelaufen, Container gestartet). Probleme = Fehler + fehlgeschlagene Downloads + Warnungen."""
+        lv = e.get("level")
+        if lv == "err":
+            return "error"
+        if lv != "warn":
+            return "info"
+        if e.get("kind") == "lan" or (e.get("kind") == "unraid" and not e.get("unread")):
+            return "notice"
+        return "warning"
 
     def notifications(self, since):
         out = []
@@ -4527,7 +4656,10 @@ class Today:
     def syslog(self, since):
         if not LOGS_ON:
             return []                      # ab 1.18.0 (Audit M2): ohne NZBLAB_LOGS=1 keine Syslog-Inhalte, auch nicht in «Heute»
-        path = f"{self.log_dir}/syslog"
+        # ab 1.20.5: ohne «syslog» auch «messages» (Synology und Co.), dort oft mit ISO-Zeit («2026-11-29T10:00:00+01:00 nas …»)
+        path = self.syslog_path()
+        if not path:
+            return []
         try:
             with open(path, "rb") as f:
                 f.seek(0, 2)
@@ -4535,21 +4667,28 @@ class Today:
                 lines = f.read().decode("utf-8", "replace").splitlines()
         except OSError:
             return []
-        year, seen, out = time.localtime().tm_year, {}, []
+        now, seen, out = int(time.time()), {}, []
         for line in lines:
             if not self.SYSLOG_BAD.search(line) or self.SYSLOG_SKIP.search(line):
                 continue
-            try:
-                t = _wall_epoch(f"{year} {line[:15]}", "%Y %b %d %H:%M:%S")
-                if t > time.time() + 86400:   # Dezember-Zeilen nach Neujahr
-                    t = _wall_epoch(f"{year - 1} {line[:15]}", "%Y %b %d %H:%M:%S")
-            except ValueError:
-                continue
-            if t < since:
+            # BSD-Zeit (mit Jahreswechsel) oder ISO, wie /api/logs. Audit 1.20.5: bei BSD-Zeilen nur den Zeitstempel am Anfang lesen,
+            # sonst gewänne eine ISO-Zeit im Meldungstext (von jedem Programm schreibbar) und verschöbe die Zeile.
+            bm = LOG_TIME_BSD.match(line)
+            t = _log_future_ok(_log_time(line[:bm.end()] if bm else line, None), now)
+            if t is None or t < since:
                 continue
             # «Oct 17 14:28:38 nas kernel: …» → Quelle und Text; gleiche Meldungen zusammenfassen
-            rest = line[16:].split(" ", 1)[1] if " " in line[16:] else line[16:]
-            src, _, msg = rest.partition(": ")
+            m = LOG_TIME_ISO.match(line)
+            rest = re.sub(r"^\S*", "", line[m.end():]) if m else ""        # Sekundenbruchteile und Zeitzone weg
+            if not m:
+                m = LOG_TIME_BSD.match(line)
+                rest = line[m.end():] if m else line
+            rest = rest.strip()
+            if m and re.match(r"^[^\s:]+\s+\S+?(\[\d+\])?:", rest):
+                rest = re.sub(r"^\S+\s+", "", rest, count=1)                # Rechnername weg
+            src, sep, msg = rest.partition(": ")
+            if not sep:
+                src, msg = "", rest
             key = re.sub(r"\d+", "#", msg)[:120]
             if key in seen:
                 seen[key]["n"] += 1
@@ -4586,13 +4725,21 @@ class Today:
         items.sort(key=lambda e: -e["t"])
         dl = [e for e in items if e["kind"] == "download"]
         counts = getattr(self, "dl_counts", None) or {}
-        return {"hours": hours, "items": items[:300], "sources": self.sources(),
+        grades = [self.grade(e) for e in items]
+        failed = counts.get("failed", sum(1 for e in dl if e["level"] == "err"))
+        # Fehlgeschlagene Downloads stehen schon unter «failed», nicht nochmals als Fehler zählen
+        errors = sum(1 for e, g in zip(items, grades) if g == "error" and e["kind"] != "download")
+        # ab 1.20.5 wie die App: «Neues Gerät im Heimnetz» und gelesene Unraid-Meldungen sind Hinweise, keine Warnungen
+        warnings = grades.count("warning")
+        states = self.source_states()
+        return {"hours": hours, "items": items[:300], "sources": self.sources(states),
+                # ab 1.20.5: Grund je Quelle (True oder Text), siehe source_states
+                "source_reasons": states,
                 "summary": {"downloads": counts.get("completed", sum(1 for e in dl if e["level"] == "info")),
-                            "failed": counts.get("failed", sum(1 for e in dl if e["level"] == "err")),
-                            # Fehlgeschlagene Downloads stehen schon unter «failed», nicht nochmals als Fehler zählen
-                            "errors": sum(1 for e in items if e["level"] == "err" and e["kind"] != "download"),
-                            "warnings": sum(1 for e in items if e["level"] == "warn"),
-                            "unread": sum(1 for e in items if e.get("unread"))}}
+                            "failed": failed, "errors": errors, "warnings": warnings,
+                            "unread": sum(1 for e in items if e.get("unread")),
+                            # ab 1.20.5: Probleme = Fehler + fehlgeschlagene Downloads + Warnungen; Hinweise zählen nicht dazu
+                            "problems": errors + failed + warnings, "notices": grades.count("notice")}}
 
 
 # ---------------------------------------------------------------- Ab 1.15.0: Neustarts, Plattentemperaturen, Netz, SMART,
@@ -6877,6 +7024,8 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
                     return self.reply(500, {"error": "Suche fehlgeschlagen"}, nostore)
             if u.path == "/api/info":
                 return self.reply(200, {"version": VERSION, "hostname": nas_hostname(), "interval": INTERVAL,
+                                        # ab 1.20.5: True oder Grund («missing», «dir» = falsche Hostseite, «invalid»)
+                                        "hostname_file": hostname_state(),
                                         "heat_alert": HEAT_ALERT, "push": bool(NTFY_URL), "since": store.first_t() or now,
                                         # Fehlen die Host-Ordner, sagt die App, wie man sie ergänzt
                                         "host_sys": HOST_SYS == "/host/sys", "host_proc": HOST_PROC == "/host/proc",

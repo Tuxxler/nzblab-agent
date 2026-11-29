@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.4")
+        self.assertEqual(info["version"], "1.20.5")
         srv.shutdown()
 
 
@@ -5308,6 +5308,303 @@ class Gesamtpruefung1aTest(unittest.TestCase):
         with patch.object(srv, "shutdown_request") as sd:
             srv.process_request_thread(req, ("127.0.0.1", 5555))
         sd.assert_called_once_with(req)
+
+
+class Agent1205Test(unittest.TestCase):
+    """1.20.5 (Tester-Feedback Unraid): «Heute» zählt wie die App (HeuteEinordnung), Quellen mit Grund, messages-Rückfall,
+    leerer Container-Ordner, Datei mit dem Namen des NAS."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def today(self, **kw):
+        args = dict(files_root=f"{self.d}/s", notify_dir=f"{self.d}/n", log_dir=f"{self.d}/log", docker_dir=f"{self.d}/docker")
+        args.update(kw)
+        return a.Today(a.Store(":memory:"), **args)
+
+    def notify(self, sub, name, ts, importance, subject):
+        write(f"{self.d}/n/{sub}/{name}.notify", f'timestamp={ts}\nsubject="{subject}"\nimportance="{importance}"\n')
+
+    # Dieselben Fälle wie HeuteEinordnung.stufe in der App (Kotlin): Stufe err = Fehler; warn = Warnung, ausser neues Gerät im
+    # Heimnetz und gelesene Unraid-Meldung (Hinweis); alles andere Info (auch «Platte angelaufen»)
+    PARITY = [
+        ({"kind": "docker", "level": "err"}, "error"),
+        ({"kind": "download", "level": "err"}, "error"),
+        ({"kind": "unraid", "level": "err", "unread": False}, "error"),
+        ({"kind": "unraid", "level": "warn", "unread": True}, "warning"),
+        ({"kind": "unraid", "level": "warn", "unread": False}, "notice"),
+        ({"kind": "unraid", "level": "warn"}, "notice"),
+        ({"kind": "lan", "level": "warn"}, "notice"),
+        ({"kind": "syslog", "level": "warn"}, "warning"),
+        ({"kind": "heat", "level": "warn"}, "warning"),
+        ({"kind": "disk", "level": "info", "title": "Platte disk1 angelaufen"}, "info"),
+        ({"kind": "download", "level": "info"}, "info"),
+        ({"kind": "unraid", "level": "info", "unread": True}, "info"),
+    ]
+
+    def test_einordnung_wie_app(self):
+        for e, want in self.PARITY:
+            self.assertEqual(a.Today.grade(e), want, e)
+
+    def test_einordnung_gleich_in_web_html(self):
+        """Die Browser-Seite rechnet mit derselben Regel (node, falls vorhanden; sonst nur Textprüfung)."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(a.__file__)), "web.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertNotIn("Quellen nicht verbunden", html)
+        self.assertNotIn("Quelle nicht verbunden", html)
+        self.assertIn("«Log excerpts» auf 1", html)
+        self.assertIn('e.kind === "lan" || (e.kind === "unraid" && !e.unread)', html)
+        node = shutil.which("node")
+        if not node:
+            return
+        start = html.index("function grade(e)")
+        js = html[start:html.index("const isProblem", start)]
+        js += "const cases = " + json.dumps([e for e, _ in self.PARITY]) + ";\nconsole.log(JSON.stringify(cases.map(grade)));\n"
+        import subprocess
+        out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), [w for _, w in self.PARITY])
+
+    def test_tester_szenario_unraid(self):
+        """Wie im Bildschirmfoto: viele Unraid-Warnungen (teils gelesen), ein neues Gerät, angelaufene Platte, ein Alarm;
+        Log-Pfad eingebunden, aber Schalter NZBLAB_LOGS aus; kein SABnzbd; Container-Ordner leer (falsche Hostseite)."""
+        now = int(time.time())
+        for i in range(20):
+            self.notify("unread", f"w{i}", now - 100 - i, "warning", f"Warnung {i}")
+        for i in range(15):
+            self.notify("archive", f"r{i}", now - 200 - i, "warning", f"Gelesen {i}")
+        for i in range(36):
+            self.notify("unread", f"i{i}", now - 300 - i, "normal", f"Info {i}")
+        self.notify("unread", "alarm", now - 50, "alert", "Array-Alarm")
+        store = a.Store(":memory:")
+        store.add_event("lan", "warn", "Neues Gerät im Heimnetz", "Gerät")
+        store.add_wake(now - 30, "disk1", {"quiet_min": 40, "top": []})
+        os.makedirs(f"{self.d}/docker")
+        write(f"{self.d}/log/syslog", time.strftime("%b %d %H:%M:%S", time.localtime(now - 10)) + " nas kernel: I/O error\n")
+        t = a.Today(store, files_root=f"{self.d}/s", notify_dir=f"{self.d}/n", log_dir=f"{self.d}/log", docker_dir=f"{self.d}/docker")
+        with patch.object(a, "LOGS_ON", False):
+            r = t.collect(24)
+        s = r["summary"]
+        self.assertEqual(s["errors"], 1)
+        self.assertEqual(s["warnings"], 20)                  # vorher 36: gelesene Meldungen und neues Gerät zählten mit
+        self.assertEqual(s["notices"], 16)
+        self.assertEqual(s["failed"], 0)
+        self.assertEqual(s["problems"], 21)
+        self.assertEqual(s["unread"], 57)
+        # Probleme-Zahl = Liste unter «Probleme» (wie die App: Fehler + Warnungen in der Liste)
+        self.assertEqual(sum(1 for e in r["items"] if a.Today.grade(e) in ("error", "warning")), s["problems"])
+        wake = [e for e in r["items"] if e["kind"] == "disk"]
+        self.assertEqual((len(wake), wake[0]["level"]), (1, "info"))
+        self.assertEqual([e for e in r["items"] if e["kind"] == "syslog"], [])
+        rs = r["source_reasons"]
+        self.assertEqual(rs["syslog"], "off")
+        self.assertEqual(rs["downloads"], "unused")
+        self.assertEqual(rs["docker"], "empty")
+        self.assertIs(rs["unraid"], True)
+        # «sources» bleibt reines Ja/Nein mit denselben Schlüsseln wie bisher (ältere Apps)
+        self.assertEqual(r["sources"], {"unraid": True, "downloads": False, "docker": False, "syslog": False})
+        self.assertTrue(all(isinstance(v, bool) for v in r["sources"].values()))
+
+    def test_systemprotokoll_gruende(self):
+        t = self.today()
+        with patch.object(a, "LOGS_ON", False):
+            self.assertEqual(t.syslog_state(), "off")
+        with patch.object(a, "LOGS_ON", True):
+            self.assertEqual(t.syslog_state(), "no_path")
+            os.makedirs(f"{self.d}/log")
+            self.assertEqual(t.syslog_state(), "no_file")
+            write(f"{self.d}/log/kern.log", "x\n")
+            self.assertEqual(t.syslog_state(), "no_file")
+            write(f"{self.d}/log/messages", "x\n")
+            self.assertIs(t.syslog_state(), True)
+            self.assertTrue(t.sources()["syslog"])
+
+    def test_systemprotokoll_nur_root_lesbar(self):
+        """VM-Test 1.20.5: Synology (PUID 1026) und TrueNAS (PUID 8099) dürfen messages/syslog nicht lesen. Grund «unreadable»,
+        «sources» bleibt true wie bis 1.20.4 (ältere Apps sagen sonst «Schalter/Pfad ergänzen»). Abgeschaltet bleibt «off»."""
+        t = self.today()
+        write(f"{self.d}/log/messages", "geheimer Inhalt\n")
+        real_open = open
+
+        def no_read(path, *x, **k):
+            if str(path).endswith(("/log/messages", "/log/syslog")):
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *x, **k)
+        with patch.object(a, "LOGS_ON", True), patch("builtins.open", no_read):
+            self.assertEqual(t.syslog_state(), "unreadable")
+            st = t.source_states()
+            self.assertEqual(st["syslog"], "unreadable")
+            self.assertIs(t.sources(st)["syslog"], True)
+            r = t.collect(24)
+            self.assertEqual(r["source_reasons"]["syslog"], "unreadable")
+            self.assertIs(r["sources"]["syslog"], True)
+            self.assertNotIn("geheimer Inhalt", json.dumps(r))
+            self.assertEqual([e for e in r["items"] if e["kind"] == "syslog"], [])
+        with patch.object(a, "LOGS_ON", False), patch("builtins.open", no_read):
+            self.assertEqual(t.syslog_state(), "off")
+            self.assertIs(t.sources()["syslog"], False)
+        # syslog unlesbar, obwohl messages lesbar wäre: zählt die gewählte Datei (syslog hat Vorrang)
+        write(f"{self.d}/log/syslog", "x\n")
+        with patch.object(a, "LOGS_ON", True), patch("builtins.open", no_read):
+            self.assertEqual(t.syslog_state(), "unreadable")
+        with patch.object(a, "LOGS_ON", True):
+            self.assertIs(t.syslog_state(), True)
+
+    def test_web_html_kennt_systemprotokoll_unlesbar(self):
+        html = open(os.path.join(os.path.dirname(os.path.abspath(a.__file__)), "web.html"), encoding="utf-8").read()
+        self.assertIn("unreadable: \"Systemprotokoll (freiwillig): Die Datei darf nur root lesen.", html)
+        self.assertIn("PUID=0 gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur.", html)
+
+    def test_messages_rueckfall_geschwaerzt(self):
+        now = int(time.time())
+        iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 60))
+        bsd = time.strftime("%b %d %H:%M:%S", time.localtime(now - 90))
+        write(f"{self.d}/log/messages",
+              f"{iso} DS920 kernel: [123.4] ata1: failed command READ from 192.168.1.77 mail bob@example.com\n"
+              f"{bsd} DS920 synoscgi_SYNO.Core[42]: error: cannot open /volume1/x token=abcdef123456\n"
+              f"{iso} DS920 kernel: alles gut\n")
+        t = self.today()
+        with patch.object(a, "LOGS_ON", False):
+            self.assertEqual([e for e in t.collect(24)["items"] if e["kind"] == "syslog"], [])
+        with patch.object(a, "LOGS_ON", True):
+            r = t.collect(24)
+        items = [e for e in r["items"] if e["kind"] == "syslog"]
+        self.assertEqual(len(items), 2, items)
+        self.assertEqual({e["title"] for e in items}, {"Systemprotokoll: kernel", "Systemprotokoll: synoscgi_SYNO.Core"})
+        blob = json.dumps(items)
+        for secret in ("192.168.1.77", "bob@example.com", "abcdef123456", "DS920"):
+            self.assertNotIn(secret, blob, secret)
+        self.assertTrue(all(len(e["text"]) <= 310 for e in items))
+        self.assertIs(r["source_reasons"]["syslog"], True)
+        # syslog hat Vorrang vor messages
+        write(f"{self.d}/log/syslog", time.strftime("%b %d %H:%M:%S", time.localtime(now - 5)) + " nas emhttpd: error: Unraid\n")
+        with patch.object(a, "LOGS_ON", True):
+            titles = {e["title"] for e in t.collect(24)["items"] if e["kind"] == "syslog"}
+        self.assertEqual(titles, {"Systemprotokoll: emhttpd"})
+
+    def test_container_ordner_gruende(self):
+        t = self.today()
+        self.assertEqual(t.docker_state(), "no_path")
+        os.makedirs(f"{self.d}/docker")
+        self.assertEqual(t.docker_state(), "empty")                  # Docker hat bei falscher Hostseite einen leeren Ordner angelegt
+        os.makedirs(f"{self.d}/docker/zufall")
+        self.assertEqual(t.docker_state(), "empty")                  # kein Container-Ordner darin
+        write(f"{self.d}/docker/abc/config.v2.json", '{"Name": "/plex", "State": {}}')
+        self.assertIs(t.docker_state(), True)
+        real_open = open
+
+        def no_read(path, *x, **k):
+            if str(path).endswith("config.v2.json"):
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *x, **k)
+        with patch("builtins.open", no_read):
+            self.assertEqual(t.docker_state(), "unreadable")         # nur root darf lesen (PUID ohne root)
+        with patch.object(a.os, "listdir", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(t.docker_state(), "unreadable")
+        self.assertTrue(t.sources()["docker"])
+
+    def test_downloads_nur_mit_sabnzbd(self):
+        import sqlite3
+        t = self.today()
+        self.assertEqual(t.downloads_state(), "unused")
+        # SABnzbd-Container (Image), aber kein Verlauf lesbar → Hinweis
+        write(f"{self.d}/docker/abc/config.v2.json", json.dumps({"Name": "/downloader", "Config": {"Image": "lscr.io/linuxserver/sabnzbd:latest",
+                                                                                              "Env": ["API_KEY=geheim"]}}))
+        t._sab = (0, None, False)
+        self.assertEqual(t.downloads_state(), "not_found")
+        # Ordner in appdata ohne Verlauf → ebenfalls Hinweis
+        t2 = self.today(docker_dir=f"{self.d}/nix")
+        os.makedirs(f"{self.d}/s/appdata/SABnzbd")
+        self.assertEqual(t2.downloads_state(), "not_found")
+        # Mit Verlauf → an
+        os.makedirs(f"{self.d}/s/appdata/sabnzbd/admin")
+        db = sqlite3.connect(f"{self.d}/s/appdata/sabnzbd/admin/history1.db")
+        db.execute("CREATE TABLE history (completed INTEGER, name TEXT, category TEXT, status TEXT, bytes INTEGER, fail_message TEXT)")
+        db.commit(); db.close()
+        t3 = self.today(docker_dir=f"{self.d}/nix")
+        self.assertIs(t3.downloads_state(), True)
+        self.assertTrue(t3.sources()["downloads"])
+
+    def test_audit_docker_unlesbar_bleibt_ja_fuer_alte_apps(self):
+        """Audit 1.20.5: Pfad da, aber nur root darf lesen → «sources» bleibt true (ältere Apps sagen sonst fälschlich «Pfad ergänzen»),
+        der Grund steht in «source_reasons». Leerer Ordner (falsche Hostseite) → false."""
+        t = self.today()
+        with patch.object(t, "docker_state", return_value="unreadable"):
+            st = t.source_states()
+            self.assertEqual(st["docker"], "unreadable")
+            self.assertIs(t.sources(st)["docker"], True)
+        for why in ("empty", "no_path"):
+            with patch.object(t, "docker_state", return_value=why):
+                self.assertIs(t.sources()["docker"], False, why)
+
+    def test_audit_sab_seen_kaputtes_json_und_keine_env(self):
+        """Audit 1.20.5: tief verschachteltes oder kaputtes config.v2.json bricht «Heute» nicht ab; Env-Inhalte erscheinen nirgends."""
+        write(f"{self.d}/docker/a/config.v2.json", "[" * 200000)
+        write(f"{self.d}/docker/b/config.v2.json", "{kaputt")
+        write(f"{self.d}/docker/c/config.v2.json", json.dumps({"Name": "/sab", "Config": {"Image": "lscr.io/linuxserver/sabnzbd",
+                                                                                       "Env": ["SAB_API_KEY=supergeheim123"]}}))
+        t = self.today()
+        r = t.collect(24)
+        self.assertEqual(r["source_reasons"]["downloads"], "not_found")
+        self.assertNotIn("supergeheim123", json.dumps(r))
+
+    def test_audit_bsd_zeile_iso_im_text_verschiebt_nicht(self):
+        """Audit 1.20.5: eine ISO-Zeit im Meldungstext einer BSD-Zeile darf die Zeit nicht bestimmen (Zeile «verstecken»)."""
+        now = int(time.time())
+        bsd = time.strftime("%b %d %H:%M:%S", time.localtime(now - 30))
+        write(f"{self.d}/log/syslog", f"{bsd} nas app: 2001-01-01T00:00:00Z error: verstecke mich\n")
+        with patch.object(a, "LOGS_ON", True):
+            items = [e for e in self.today().collect(24)["items"] if e["kind"] == "syslog"]
+        self.assertEqual(len(items), 1, items)
+        self.assertLess(abs(items[0]["t"] - (now - 30)), 5)
+        self.assertEqual(items[0]["title"], "Systemprotokoll: app")
+
+    def test_hostname_datei(self):
+        f = f"{self.d}/hostname"
+        self.assertEqual(a.hostname_state(f), "missing")
+        os.makedirs(f)                                               # falsche Hostseite: Docker legt einen leeren Ordner an
+        self.assertEqual(a.hostname_state(f), "dir")
+        with patch.object(a, "HOST_HOSTNAME_FILE", f):
+            self.assertEqual(a.nas_hostname(), a.socket.gethostname())   # Rückfall auf die Container-Kennung, kein Absturz
+        os.rmdir(f)
+        write(f, "  \n")
+        self.assertEqual(a.hostname_state(f), "invalid")
+        write(f, "Tower\n")
+        self.assertIs(a.hostname_state(f), True)
+        with patch.object(a, "HOST_HOSTNAME_FILE", f):
+            self.assertEqual(a.nas_hostname(), "Tower")
+            self.assertIs(self.today().source_states()["hostname"], True)
+
+    def test_endpunkte(self):
+        os.makedirs(f"{self.d}/docker")
+        srv = Server115(today=self.today())
+        try:
+            code, r, _ = srv.get("/api/today")
+            self.assertEqual(code, 200)
+            self.assertEqual(set(r["sources"]), {"unraid", "downloads", "docker", "syslog"})
+            self.assertEqual(set(r["source_reasons"]), {"unraid", "downloads", "docker", "syslog", "hostname"})
+            self.assertEqual(r["source_reasons"]["docker"], "empty")
+            for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
+                self.assertIsInstance(r["summary"][k], int, k)
+            code, info, _ = srv.get("/api/info")
+            self.assertEqual(info["version"], "1.20.5")
+            self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
+            self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
+            self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
+        finally:
+            srv.close()
+
+    def test_vorlage_hostseiten_und_changelog(self):
+        import xml.etree.ElementTree as ET
+        root = ET.parse(os.path.join(os.path.dirname(os.path.abspath(a.__file__)), "unraid", "nzblab-agent.xml")).getroot()
+        desc = {c.get("Target"): c.get("Description") for c in root.iter("Config")}
+        self.assertIn("enter /etc/hostname as the HOST path", desc["/host/etc/hostname"])
+        self.assertIn("enter /var/lib/docker/containers as the HOST path", desc["/host/docker/containers"])
+        self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
+        self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
+        self.assertIn("Log excerpts (optional)", desc["/host/log"])
+        self.assertTrue(root.findtext("Changes").startswith("1.20.5:"))
 
 
 def calendar_ts(y, mo, d, h, mi, s):
