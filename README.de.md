@@ -263,8 +263,8 @@ python3 test_agent.py        # im Ordner mit nzblab_agent.py (im App-Repo: agent
 
 ## Datei-Index (ab 1.1.0)
 
-Mit dem Pfad `/host/mnt/user` (nur lesen) baut der Agent alle 6 Stunden einen Index aller Ordner und Dateien der Freigaben
-(ohne `appdata`, `system`, `domains`, `isos`; änderbar mit `FILES_EXCLUDE`, Intervall mit `FILES_EVERY_HOURS`).
+Mit dem Pfad `/host/mnt/user` (nur lesen) baut der Agent einmal am Tag nachts (3 Uhr Ortszeit des NAS, `FILES_AT_HOUR`; ab 1.20.6, vorher alle 6 Stunden) einen Index aller Ordner und Dateien der Freigaben
+(ohne `appdata`, `system`, `domains`, `isos`; änderbar mit `FILES_EXCLUDE`, Intervall in Stunden mit `FILES_EVERY_HOURS`, z. B. 168 = einmal pro Woche; unter 24 ohne feste Stunde).
 Die App sucht dann direkt darin. Endpunkte: `GET /api/files/status`, `GET /api/files/search?q=…`, `POST /api/files/refresh`.
 
 
@@ -386,7 +386,7 @@ und antwortet sonst sofort mit `building: true`, leerer Liste und dem Stand des 
 - Folgen aus dem Dateinamen: `S01E02`, `s1e2`, `S01E01E02`, `1x02`. `S01E001` (drei und mehr Stellen) gilt als durchlaufende
   Nummer wie bei One Piece: Lücken dann über die ganze Nummernfolge (`S01E492`, `S01E780-S01E782`). Staffel 0 (Specials) ohne Lücken.
   `mixed_numbering`: in einer Serie gibt es beides.
-- «Neu» vergleicht die letzten zwei Index-Läufe (alle 6 Stunden): Am Ende jedes Laufs merkt sich der Agent die Videodateien des
+- «Neu» vergleicht die letzten zwei Index-Läufe (jede Nacht): Am Ende jedes Laufs merkt sich der Agent die Videodateien des
   vorherigen Laufs (Tabelle `inv_prev`). Nach dem ersten Lauf ist noch nichts «neu» (`previous: 0`).
 
 ## WireGuard (ab 1.8.0)

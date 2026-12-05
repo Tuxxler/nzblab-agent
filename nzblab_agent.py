@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.5"
+VERSION = "1.20.6"
 
 
 def env_num(name, default, kind=int):
@@ -222,7 +222,11 @@ class AppdataSizes:
             return res
 
 
-FILES_EVERY_H = env_num("FILES_EVERY_HOURS", 6, float)
+# Ab 1.20.6 (Rückmeldung eines Testers: der Lauf alle 6 Stunden weckte die schlafenden Platten): Vorgabe einmal am Tag, und zwar
+# nachts in der Stunde FILES_AT_HOUR (Ortszeit des NAS, Vorgabe 3 Uhr, wie der Unraid-Mover). FILES_EVERY_HOURS=168 = einmal pro
+# Woche; unter 24 Stunden gilt das alte Verhalten ohne feste Stunde. FILES_AT_HOUR=-1 = ohne feste Stunde.
+FILES_EVERY_H = max(1.0, env_num("FILES_EVERY_HOURS", 24, float))
+FILES_AT_HOUR = env_num("FILES_AT_HOUR", 3, int)
 # Doppelte Dateien (ab 1.8.0): höchstens so viele Dateien pro Lauf prüfen, je Datei nur erstes und letztes MiB lesen
 DUP_MAX_FILES = env_num("DUP_MAX_FILES", 2000, int)
 DUP_PRE_MB = 100            # ab 1.13.0: Duplikat-Kandidaten ab dieser Grösse nach jedem Index-Lauf vorrechnen (kleinste Stufe der App)
@@ -1742,7 +1746,7 @@ class FileIndex:
                 "progress": {"dirs": self.state["dirs"], "files": self.state["files"]},
                 "dirs": int(self.meta("dirs", "0")), "files": int(self.meta("files", "0")),
                 "last": int(self.meta("last", "0")), "duration": int(self.meta("duration", "0")),
-                "every_hours": FILES_EVERY_H, "excluded": sorted(self.exclude)}
+                "every_hours": FILES_EVERY_H, "at_hour": files_at_hour(), "excluded": sorted(self.exclude)}
 
     # Ordner, die sich von selbst füllen und gerne vergessen gehen (Name, auf Ebene 1 oder 2 der Freigaben)
     CLEANUP_NAMES = {"downloads", "complete", "completed", "incomplete", "_papierkorb", "papierkorb", ".recycle.bin", "trash", "eingang"}
@@ -2181,12 +2185,53 @@ def _wg_parse(out, now, names):
     return {"available": True, "reason": "ok", "interfaces": list(ifaces.values())}
 
 
+def files_at_hour(every_h=None, at_hour=None):
+    """Feste Nachtstunde des Index-Laufs, oder None (Intervall unter 24 Stunden oder FILES_AT_HOUR ausserhalb 0–23)."""
+    every_h = FILES_EVERY_H if every_h is None else every_h
+    at_hour = FILES_AT_HOUR if at_hour is None else at_hour
+    return at_hour if every_h >= 24 and 0 <= at_hour <= 23 else None
+
+
+def _local_hour(now):
+    """Stunde in Ortszeit des NAS (Zeitzone des Hosts, sonst die des Containers)."""
+    tz = _host_tz()
+    if tz is not None:
+        import datetime
+        return datetime.datetime.fromtimestamp(now, tz).hour
+    return time.localtime(now).tm_hour
+
+
+def files_due(last, now, has_sizes, every_h=None, at_hour=None, hour=None):
+    """Ab 1.20.6: Ist ein Index-Lauf fällig? Ohne Index sofort. Mit fester Nachtstunde: frühestens 12 Stunden vor Ablauf des Intervalls
+    und nur in dieser Stunde (so wecken die Läufe die Platten nachts, nicht tagsüber); lief der Agent in der Stunde nie (NAS nachts aus),
+    spätestens einen Tag nach Ablauf."""
+    every_h = FILES_EVERY_H if every_h is None else every_h
+    if not has_sizes or last <= 0:
+        return True
+    age = now - last
+    h = files_at_hour(every_h, at_hour)
+    if h is None:
+        return age >= every_h * 3600
+    days_h = max(1, int(every_h / 24 + 0.5)) * 24     # feste Nachtstunde: Takt in ganzen Nächten (30 Std. = jede Nacht, 36 = jede 2.)
+    if age >= (days_h + 24) * 3600:
+        return True
+    return age >= (days_h - 12) * 3600 and (_local_hour(now) if hour is None else hour) == h
+
+
+FILES_RETRY_S = 6 * 3600
+
+
 def run_indexer(index, stop):
-    """Baut den Index beim Start (wenn älter als das Intervall) und danach regelmässig neu."""
+    """Baut den Index beim Start (wenn noch keiner da ist) und danach regelmässig neu (siehe [files_due])."""
     warm = False
+    tried = 0.0      # ab 1.20.6: letzter Versuch; ein Lauf ohne Ergebnis (setzt «last» nicht) wird höchstens alle 6 Std. wiederholt
     while not stop.is_set():
         try:
-            if index.available() and (not index.has_sizes or time.time() - int(index.meta("last", "0") or 0) >= FILES_EVERY_H * 3600):
+            now = time.time()
+            last = int(index.meta("last", "0") or 0)
+            if (index.available() and files_due(last, now, index.has_sizes)
+                    and (tried <= last or now - tried >= FILES_RETRY_S)):
+                tried = int(now)               # «last» ist ganzzahlig: kurzer Lauf darf sich nicht selbst sperren
                 index.build()                  # rechnet Bestand und Duplikat-Kandidaten danach selbst vor
                 warm = True
             elif not warm and index.has_sizes:
@@ -5309,6 +5354,7 @@ BACKUP_OK = re.compile(r"(?i)(sent [\d,.]+ bytes\s+received|total size is [\d,.]
                        r"snapshot [0-9a-f]+ saved|archive fingerprint|created snapshot|sicherung (erfolgreich|abgeschlossen|fertig))")
 BACKUP_ERR = re.compile(r"(?i)(rsync error|rsync: \[|\berror\b|\bfailed\b|fatal|permission denied|no space left|fehlgeschlagen|abgebrochen)")
 LOG_TIME_ISO = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
+LOG_DATE_SLASH = re.compile(r"^(\W{0,2})(\d{4})/(\d{2})/(\d{2})(?=[T ])")
 LOG_TIME_BSD = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2})")
 
 
@@ -5450,12 +5496,24 @@ def backup_log_info(path):
     except OSError:
         return None
     ok = err = None
+    ok_at = err_at = -1
+    timed = {"ok": False, "err": False}
     err_text = ""
-    for line in lines:
-        if BACKUP_OK.search(line):
-            ok = _log_time(line, mtime)
-        elif BACKUP_ERR.search(line):
-            err, err_text = _log_time(line, mtime), redact_log(line.strip()[:LOG_LINE_MAX])[:200]
+    for i, line in enumerate(lines):
+        kind = "ok" if BACKUP_OK.search(line) else "err" if BACKUP_ERR.search(line) else None
+        if kind is None:
+            continue
+        # rsync --log-file schreibt «2026/12/04 03:00:05»
+        t = _log_time(LOG_DATE_SLASH.sub(r"\1\2-\3-\4", line, count=1), None)
+        timed[kind] = t is not None
+        t = mtime if t is None else t
+        if kind == "ok":
+            ok, ok_at = t, i
+        else:
+            err, err_at, err_text = t, i, redact_log(line.strip()[:LOG_LINE_MAX])[:200]
+    # Gleiche oder fehlende Zeit (2.114 F4): die spätere Zeile im Log entscheidet, sonst gälte ein gescheiterter Lauf als erfolgreich
+    if ok is not None and err is not None and (ok == err or not all(timed.values())):
+        err = max(err, ok + 1) if err_at > ok_at else min(err, ok - 1)
     kind = "rsync" if "rsync" in os.path.basename(path).lower() or any("rsync" in l for l in lines[-200:]) else "log"
     return {"kind": kind, "last_success": ok, "last_error": err, "error_text": err_text, "source": "Log-Datei"}
 

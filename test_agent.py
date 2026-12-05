@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.5")
+        self.assertEqual(info["version"], "1.20.6")
         srv.shutdown()
 
 
@@ -2346,6 +2346,28 @@ class Agent115Test(unittest.TestCase):
         self.assertEqual(found["kopia"]["last_success"], t - 60)
         self.assertIsNone(found["restic"]["last_error"])              # ehrlich: unbekannt
         self.assertEqual(found["restic"]["found_by"], "auto")
+
+    def test_backup_log_fehler_nach_erfolg(self):
+        """2.114 F4: rsync-Zeiten mit Schrägstrich, ohne Zeit oder in derselben Sekunde: ein gescheiterter letzter Lauf gilt nie als erfolgreich."""
+        ok = "sent 1,234 bytes  received 43 bytes  120.00 bytes/sec"
+        bad = "rsync error: error in file IO (code 11) at receiver.c(393)"
+        cases = {
+            "slash": ("2026/12/03 03:10:00 [123] ", "2026/12/04 03:00:05 [456] "),
+            "ohne": ("", ""),
+            "gleich": ("2026/12/04 03:00:05 [1] ", "2026/12/04 03:00:05 [1] "),
+            "halb": ("2026-12-03 03:10:00 ", ""),
+        }
+        log = f"{self.d}/logs/rsync-reihenfolge.log"
+        for name, (first, second) in cases.items():
+            write(log, f"{first}{ok}\n{second}{bad}\n")
+            i = a.backup_log_info(log)
+            self.assertGreater(i["last_error"], i["last_success"], name)
+            write(log, f"{first}{bad}\n{second}{ok}\n")
+            i = a.backup_log_info(log)
+            self.assertLess(i["last_error"], i["last_success"], name)
+        write(log, f"2026/12/03 03:10:00 [1] {ok}\n")
+        i = a.backup_log_info(log)
+        self.assertEqual(time.strftime("%Y-%m-%d %H:%M", time.localtime(i["last_success"])), "2026-12-03 03:10")
 
     def test_backup_log_und_endpunkt(self):
         log = f"{self.d}/logs/rsync-backup.log"
@@ -5588,7 +5610,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.5")
+            self.assertEqual(info["version"], "1.20.6")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5604,7 +5626,78 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.5:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.6:"))
+
+
+class FilesScheduleTest(unittest.TestCase):
+    """1.20.6 (Tester-Rückmeldung: Index alle 6 Stunden weckte die Platten): Vorgabe einmal am Tag in der Nachtstunde."""
+    H = 3600
+
+    def test_vorgabe_taeglich_um_3_uhr(self):
+        self.assertEqual(a.FILES_EVERY_H, 24.0)
+        self.assertEqual(a.FILES_AT_HOUR, 3)
+        self.assertEqual(a.files_at_hour(), 3)
+
+    def test_ohne_index_sofort(self):
+        self.assertTrue(a.files_due(0, 1000 * self.H, True, 24, 3, hour=14))
+        self.assertTrue(a.files_due(900 * self.H, 1000 * self.H, False, 24, 3, hour=14))   # alte Datenbank ohne Ordnergrössen
+
+    def test_nur_in_der_nachtstunde(self):
+        now = 1000 * self.H
+        self.assertFalse(a.files_due(now - 25 * self.H, now, True, 24, 3, hour=14))        # tagsüber nie, auch wenn fällig
+        self.assertTrue(a.files_due(now - 23 * self.H, now, True, 24, 3, hour=3))          # nachts, auch knapp vor 24 Std.
+        self.assertFalse(a.files_due(now - 6 * self.H, now, True, 24, 3, hour=3))          # nicht zweimal pro Nacht
+
+    def test_woechentlich(self):
+        now = 1000 * self.H
+        self.assertFalse(a.files_due(now - 3 * 24 * self.H, now, True, 168, 3, hour=3))
+        self.assertTrue(a.files_due(now - 7 * 24 * self.H + 2 * self.H, now, True, 168, 3, hour=3))
+
+    def test_nas_nachts_aus_spaetestens_einen_tag_danach(self):
+        now = 1000 * self.H
+        self.assertTrue(a.files_due(now - 49 * self.H, now, True, 24, 3, hour=14))
+
+    def test_krumme_stunden_in_ganzen_naechten(self):
+        now = 1000 * self.H
+        self.assertTrue(a.files_due(now - 20 * self.H, now, True, 30, 3, hour=3))          # 30 Std. = jede Nacht
+        self.assertFalse(a.files_due(now - 23 * self.H, now, True, 36, 3, hour=3))         # 36 Std. = jede 2. Nacht
+        self.assertTrue(a.files_due(now - 47 * self.H, now, True, 36, 3, hour=3))
+        self.assertFalse(a.files_due(now - 47 * self.H, now, True, 60, 3, hour=3))         # 60 Std. = 2,5 → 3 Nächte wie in der App
+        self.assertTrue(a.files_due(now - 71 * self.H, now, True, 60, 3, hour=3))
+
+    def test_fehllauf_wird_nicht_jede_minute_wiederholt(self):
+        class Idx:
+            has_sizes = False
+            builds = 0
+            def available(self): return True
+            def meta(self, k, d): return "0"
+            def build(self): Idx.builds += 1
+            def precompute(self): pass
+        class Stop:
+            n = 0
+            def is_set(self): return Stop.n >= 5
+            def wait(self, t): Stop.n += 1
+        a.run_indexer(Idx(), Stop())
+        self.assertEqual(1, Idx.builds)
+
+    def test_kurzes_intervall_wie_frueher(self):
+        now = 1000 * self.H
+        self.assertIsNone(a.files_at_hour(6, 3))
+        self.assertTrue(a.files_due(now - 6 * self.H, now, True, 6, 3, hour=14))
+        self.assertFalse(a.files_due(now - 5 * self.H, now, True, 6, 3, hour=3))
+        self.assertIsNone(a.files_at_hour(24, -1))                                          # FILES_AT_HOUR=-1: ohne feste Stunde
+        self.assertTrue(a.files_due(now - 24 * self.H, now, True, 24, -1, hour=14))
+
+    def test_status_nennt_intervall_und_stunde(self):
+        d = tempfile.mkdtemp()
+        try:
+            idx = a.FileIndex(os.path.join(d, "files.db"), root=d)
+            st = idx.status()
+            self.assertEqual(st["every_hours"], 24.0)
+            self.assertEqual(st["at_hour"], 3)
+            idx.db.close()
+        finally:
+            shutil.rmtree(d)
 
 
 def calendar_ts(y, mo, d, h, mi, s):
