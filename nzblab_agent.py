@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.6"
+VERSION = "1.20.7"
 
 
 def env_num(name, default, kind=int):
@@ -4495,9 +4495,11 @@ class Today:
         return [f"{self.root}/{b}" for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
 
     def sab_db(self):
-        # Pfad einmal pro Stunde suchen (binhex, linuxserver und Co. legen ihn verschieden ab)
-        t, path, _seen = self._sab
-        if time.time() - t < 3600:
+        # Pfad suchen (binhex, linuxserver und Co. legen ihn verschieden ab) und eine Stunde merken.
+        # 1.20.7 (Tester): Gibt es SABnzbd, aber der Verlauf fehlt noch, nach 5 Min. nochmals suchen (ein eben ergänzter
+        # Pfad /host/mnt/user wirkte sonst erst nach einer Stunde). Ohne SABnzbd bleibt es bei einer Stunde (Platten schlafen lassen).
+        t, path, seen = self._sab
+        if time.time() - t < (300 if (seen and not path) else 3600):
             return path
         path = None
         for base in self._sab_bases():

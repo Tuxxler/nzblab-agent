@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.6")
+        self.assertEqual(info["version"], "1.20.7")
         srv.shutdown()
 
 
@@ -4844,6 +4844,40 @@ class Agent1202Test(unittest.TestCase):
             self.assertTrue((t.sab_db() or "").endswith("history1.db"), sub)
 
 
+class Agent1207Test(unittest.TestCase):
+    """1.20.7 (Tester): ein eben ergänzter Pfad zum SABnzbd-Verlauf wirkt nach 5 Min., nicht erst nach 1 Std."""
+
+    def test_nicht_gefunden_sucht_nach_5_min_nochmals(self):
+        root = tempfile.mkdtemp()
+        os.makedirs(f"{root}/appdata/sabnzbd/admin")      # SABnzbd ist da, der Verlauf (noch) nicht
+        t = a.Today(a.Store(":memory:"), files_root=root)
+        self.assertIsNone(t.sab_db())
+        self.assertTrue(t._sab[2], "SABnzbd gesehen")
+        write(f"{root}/appdata/sabnzbd/admin/history1.db", "x")
+        self.assertIsNone(t.sab_db())                      # sofort danach: noch gemerkt (nicht bei jeder Abfrage suchen)
+        t._sab = (time.time() - 301, None, True)           # 5 Min. später
+        self.assertTrue((t.sab_db() or "").endswith("history1.db"))
+
+    def test_ohne_sabnzbd_erst_nach_einer_stunde(self):
+        root = tempfile.mkdtemp()
+        t = a.Today(a.Store(":memory:"), files_root=root)
+        self.assertIsNone(t.sab_db())
+        self.assertFalse(t._sab[2])
+        write(f"{root}/appdata/sabnzbd/admin/history1.db", "x")
+        t._sab = (time.time() - 301, None, False)          # 5 Min. später: ohne SABnzbd noch nicht suchen (Platten schlafen lassen)
+        self.assertIsNone(t.sab_db())
+        t._sab = (time.time() - 3601, None, False)
+        self.assertTrue((t.sab_db() or "").endswith("history1.db"))
+
+    def test_gefunden_bleibt_eine_stunde(self):
+        root = tempfile.mkdtemp()
+        write(f"{root}/appdata/sabnzbd/admin/history1.db", "x")
+        t = a.Today(a.Store(":memory:"), files_root=root)
+        p = t.sab_db()
+        t._sab = (time.time() - 1800, p, True)
+        self.assertEqual(t.sab_db(), p)
+
+
 class Agent1203Test(unittest.TestCase):
     """1.20.3 (Audit run-3): SMART-Typen nur lesend, Preisdatei bereinigt."""
 
@@ -5610,7 +5644,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.6")
+            self.assertEqual(info["version"], "1.20.7")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5626,7 +5660,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.6:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.7:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
