@@ -996,7 +996,12 @@ function sourceHints(T) {
   const r = T.source_reasons || {}, unraid = isUnraid(), fehlt = [], frei = [];
   if (r.unraid && r.unraid !== true && S.info?.array === true)
     fehlt.push(["Unraid-Meldungen", "Pfad /tmp/notifications → /host/notifications (nur lesen) ergänzen."]);
-  if (r.downloads === "not_found")
+  // ab 1.20.9: appdata ist eine exklusive Freigabe (Unraid 6.12+) auf einem Pool, den der Agent nicht sieht
+  const pool = T.appdata_pool_missing;
+  // Review 1.20.9: unabhängig von «downloads» (ohne lesbares appdata sieht der Agent SABnzbd oft gar nicht → «unused»)
+  if (pool)
+    fehlt.push(["appdata", `appdata liegt als exklusive Freigabe auf dem Pool «${pool}». Pfad /mnt/${pool} → /host/mnt/${pool} (nur lesen) ergänzen. Erst dann sieht der Agent den Verlauf von SABnzbd und die Daten der Container.`]);
+  else if (r.downloads === "not_found")
     fehlt.push(["Downloads", unraid ? "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Pfad /mnt/user → /host/mnt/user (nur lesen)."
       : "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Ordner mit den Container-Daten als /host/mnt/user (nur lesen)."]);
   if (r.docker === "empty")

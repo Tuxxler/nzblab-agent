@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.8")
+        self.assertEqual(info["version"], "1.20.9")
         srv.shutdown()
 
 
@@ -5644,7 +5644,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.8")
+            self.assertEqual(info["version"], "1.20.9")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5660,7 +5660,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.8:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.9:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -5737,6 +5737,98 @@ class FilesScheduleTest(unittest.TestCase):
 def calendar_ts(y, mo, d, h, mi, s):
     import calendar
     return calendar.timegm((y, mo, d, h, mi, s))
+
+
+class Agent1209ExklusivTest(unittest.TestCase):
+    """1.20.9 (Tester): Unraid-«exklusive» Freigabe: /mnt/user/appdata ist ein Symlink auf /mnt/<pool>/appdata, der im Container
+    ins Leere zeigt. share_dir lenkt nur Ziele unter /mnt/ auf /host/mnt/<pool>/… oder CACHE_ROOTS um; fehlt der Pool, nennt
+    share_pool_missing seinen Namen."""
+    def setUp(self):
+        a._SHARE_MEMO.clear()
+        self.d = tempfile.mkdtemp()
+        self.user = os.path.join(self.d, "user")
+        os.makedirs(self.user)
+        self.cache = os.path.join(self.d, "cache")
+        os.makedirs(os.path.join(self.cache, "appdata", "plex"))
+        with open(os.path.join(self.cache, "appdata", "plex", "x.db"), "wb") as f:
+            f.write(b"x" * 5000)
+        self.link = os.path.join(self.user, "appdata")
+        os.symlink("/mnt/cache/appdata", self.link)        # so legt Unraid es an: absolutes Ziel auf dem Host
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_folgt_dem_pool_in_cache_roots(self):
+        with patch.object(a, "CACHE_ROOTS", [self.cache]), patch.object(a, "FILES_ROOT", self.user):
+            self.assertEqual(a.share_dir(self.link), os.path.join(self.cache, "appdata"))
+            self.assertEqual(a.share_pool_missing(self.link), "")
+            r = a.AppdataSizes(ttl=3600).get(wait=5)
+            self.assertTrue(r["available"])
+            self.assertEqual(r["root"], os.path.join(self.cache, "appdata"))
+            self.assertEqual([c["name"] for c in r["containers"]], ["plex"])
+            self.assertNotIn("pool_missing", r)
+
+    def test_pool_fehlt_wird_genannt(self):
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]), patch.object(a, "FILES_ROOT", self.user):
+            self.assertEqual(a.share_dir(self.link), self.link)
+            self.assertEqual(a.share_pool_missing(self.link), "cache")
+            r = a.AppdataSizes().get()
+            self.assertFalse(r["available"])
+            self.assertEqual(r["pool_missing"], "cache")
+
+    def test_nur_ziele_unter_mnt(self):
+        bad = os.path.join(self.user, "boese")
+        os.symlink("/config", bad)
+        rel = os.path.join(self.user, "rel")
+        os.symlink("../cache/appdata", rel)
+        up = os.path.join(self.user, "hoch")
+        os.symlink("/mnt/cache/../../config", up)
+        with patch.object(a, "CACHE_ROOTS", [self.cache]):
+            self.assertEqual(a.share_dir(bad), bad)
+            self.assertEqual(a.share_pool_missing(bad), "")
+            self.assertEqual(a._share_targets(up), [])
+            # relatives Ziel funktioniert schon von selbst (zeigt im Container auf einen echten Ordner)
+            self.assertEqual(a.share_dir(rel), rel)
+
+    def test_ziel_mit_symlink_ausserhalb_abgelehnt(self):
+        # Review 1.20.9: /host/mnt/<pool>/appdata selbst ein Symlink auf z. B. /config → nicht nehmen
+        evil_pool = os.path.join(self.d, "evilpool")
+        os.makedirs(evil_pool)
+        secret = os.path.join(self.d, "config")
+        os.makedirs(secret)
+        os.symlink(secret, os.path.join(evil_pool, "appdata"))
+        with patch.object(a, "CACHE_ROOTS", [evil_pool]):
+            self.assertEqual(a.share_dir(self.link), self.link)
+
+    def test_root_wechsel_verwirft_alten_messwert(self):
+        with patch.object(a, "CACHE_ROOTS", [self.cache]), patch.object(a, "FILES_ROOT", self.user):
+            s = a.AppdataSizes(ttl=3600)
+            r = s.get(wait=5)
+            self.assertEqual(r["root"], os.path.join(self.cache, "appdata"))
+            os.remove(self.link)
+            os.makedirs(os.path.join(self.link, "neu"))        # Freigabe wieder «normal»
+            a._SHARE_MEMO.clear()
+            r = s.get(wait=5)
+            self.assertEqual(r["root"], self.link)
+            self.assertEqual([c["name"] for c in r["containers"]], ["neu"])
+
+    def test_web_hinweis_unabhaengig_von_downloads(self):
+        web = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"), encoding="utf-8").read()
+        self.assertIn('  if (pool)\n    fehlt.push(["appdata",', web)
+
+    def test_normaler_ordner_unveraendert(self):
+        p = os.path.join(self.d, "normal")
+        os.makedirs(p)
+        self.assertEqual(a.share_dir(p), p)
+        self.assertEqual(a.share_pool_missing(p), "")
+
+    def test_sab_und_dienste_suche_nutzen_share_dir(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"), encoding="utf-8").read()
+        self.assertIn('share_dir(f"{self.root}/{b}") for b in ("appdata", "apps", "docker")', src)
+        self.assertIn('main = share_dir(os.path.join(FILES_ROOT, "appdata"))', src)
+        self.assertIn('"appdata_pool_missing": share_pool_missing(', src)
+        web = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"), encoding="utf-8").read()
+        self.assertIn("T.appdata_pool_missing", web)
 
 
 if __name__ == "__main__":

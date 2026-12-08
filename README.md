@@ -217,7 +217,7 @@ bearer tokens, cookie lines, keys and passwords, long random strings). The token
 | `GET /api/inventory` | Media inventory: movies, series, gaps, new since the last index (from 1.8.0) |
 | `GET /api/cache/shares` | Usage of each share on the cache (from 1.8.1; path `/mnt/cache` → `/host/mnt/cache` read-only, several pools with `CACHE_ROOTS`) |
 | `GET /api/discover` | from 1.16.0: discovered services with port, SSL, URL base and API key (see "From 1.16.0"); `DISCOVER_KEYS=0` or query `?keys=0` without keys (`apiKey: null`, codes unchanged; the app only counts them this way), `Cache-Control: no-store`, at most 10 calls per minute (`429`) |
-| `GET /api/appdata` | Size of each container folder under appdata (from 1.8.2; measures in the background at most every 6 h, needs `/mnt/user` → `/host/mnt/user` read-only) |
+| `GET /api/appdata` | Size of each container folder under appdata (from 1.8.2; measures in the background at most every 6 h, needs `/mnt/user` → `/host/mnt/user` read-only; from 1.20.9 also on an exclusive share via `/mnt/<pool>` → `/host/mnt/<pool>`, otherwise `pool_missing` names the pool) |
 | `GET /api/wireguard` | WireGuard tunnels and devices, without keys (from 1.8.0) |
 | `GET /api/host` | Linux server (from 1.14.0): `hostname`, `os` (from `/host/os-release`: `name`, `version`, `id`, `pretty`, `available`), `kernel`, `uptime_s`, `boot_time`, `cpu` (`model`, `cores`, `threads`), `load` (1/5/15 min), `mem` (bytes), `net` (interfaces with MAC, state, speed, IPv4) |
 | `GET /api/filesystems` | Linux server (from 1.14.0): `filesystems` (`device`, `mount`, `fstype`, `size`, `used`/`free` only with `measured: true`, `label`), `disks` (`dev`, `model`, `size`, `rotational`, `kind`, `temp`), `mounts_from` (`host` or `container`), `measured` (names under `/host/fs`) |
@@ -570,6 +570,7 @@ Lidarr, Readarr, Whisparr and other services are not reported.
   was cut off before its settings file was found. A cut-off foreign folder (e.g. Nextcloud
   `data`) no longer counts
 - symlinks are never followed (neither folders nor files: `O_NOFOLLOW`), only regular files up to 1 MB
+- one exception from 1.20.9: if the root folder itself (`appdata`, `apps`, `docker` under `/host/mnt/user`) is an Unraid exclusive share, i.e. a link to `/mnt/<pool>/…`, the agent uses `/host/mnt/<pool>/…` or a `CACHE_ROOTS` entry instead (only targets below `/mnt/`, never other paths)
 - XML with `DOCTYPE`/`ENTITY` is not evaluated; keys only if they look like a key (16–128 characters
   `A-Z a-z 0-9 _ - + / =`)
 - the answer contains only these fields, no other file contents (passwords, Plex token, Usenet credentials stay where they are), no

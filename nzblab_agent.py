@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.8"
+VERSION = "1.20.9"
 
 
 def env_num(name, default, kind=int):
@@ -85,6 +85,62 @@ SMALL_RUNS_ACCEPT = 3        # ab 1.20.3: so viele gleichartig kleine Index-Läu
 # Was liegt auf dem Cache, pro Freigabe (ab 1.8.1): Pool nur lesend eingebunden (Vorlage: /mnt/cache → /host/mnt/cache).
 # Mehrere Pools mit Komma, z. B. «/host/mnt/cache,/host/mnt/cache2».
 CACHE_ROOTS = [x.strip() for x in os.environ.get("CACHE_ROOTS", "/host/mnt/cache").split(",") if x.strip()]
+
+
+def share_dir(path):
+    """1.20.9 (Tester): Unraid ab 6.12 legt für «exklusive» Freigaben in /mnt/user nur einen Symlink auf /mnt/<pool>/<share> an.
+    Im Container zeigt er ins Leere (der Pool liegt unter /host/mnt/<pool> oder gar nicht vor), appdata wirkte dann leer.
+    Gibt das Ziel unter /host/mnt/<pool>/… oder in CACHE_ROOTS zurück, wenn es dort ein Ordner ist, sonst [path] unverändert.
+    Nur Ziele unter /mnt/ werden umgelenkt (nie /config oder andere Container-Pfade)."""
+    hit = _SHARE_MEMO.get(("dir", path))
+    if hit and time.monotonic() - hit[0] < SHARE_MEMO_S:
+        return hit[1]
+    res = path
+    if os.path.islink(path) and not os.path.isdir(path):
+        allowed = [os.path.realpath("/host/mnt")] + [os.path.realpath(r) for r in CACHE_ROOTS]
+        for c in _share_targets(path):
+            # Review 1.20.9: auch das aufgelöste Ziel (Zwischenstücke als Symlink) muss unter /host/mnt oder CACHE_ROOTS bleiben
+            real = os.path.realpath(c)
+            if os.path.isdir(c) and any(real == b or real.startswith(b.rstrip(os.sep) + os.sep) for b in allowed):
+                res = c
+                break
+    _SHARE_MEMO[("dir", path)] = (time.monotonic(), res)
+    return res
+
+
+# Ergebnis 5 Minuten merken: /api/today und /api/appdata fragen oft, jedes lstat/readlink ginge über das FUSE von /mnt/user
+SHARE_MEMO_S = 300.0
+_SHARE_MEMO = {}
+
+
+def _share_targets(path):
+    try:
+        t = os.readlink(path)
+    except OSError:
+        return []
+    t = os.path.normpath(t)
+    parts = t.split("/")
+    if not t.startswith("/mnt/") or len(parts) < 4 or ".." in parts:
+        return []
+    rest = "/".join(parts[3:])
+    return [os.path.join("/host/mnt", parts[2], rest)] + [os.path.join(r, rest) for r in CACHE_ROOTS]
+
+
+def share_pool_missing(path):
+    """Name des Pools, wenn [path] ein Symlink einer exklusiven Freigabe ist, dessen Pool im Container fehlt, sonst «»."""
+    hit = _SHARE_MEMO.get(("pool", path))
+    if hit and time.monotonic() - hit[0] < SHARE_MEMO_S:
+        return hit[1]
+    res = ""
+    if os.path.islink(path) and not os.path.isdir(path) and not os.path.isdir(share_dir(path)):
+        try:
+            parts = os.path.normpath(os.readlink(path)).split("/")
+        except OSError:
+            parts = []
+        if len(parts) >= 4 and parts[1] == "mnt" and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", parts[2]):
+            res = parts[2]
+    _SHARE_MEMO[("pool", path)] = (time.monotonic(), res)
+    return res
 
 
 class CacheShares:
@@ -183,7 +239,9 @@ class AppdataSizes:
     das Messen: Sie liefert den letzten Stand und «measuring», solange eine Messung läuft. Ordnergrösse = belegte Blöcke."""
 
     def __init__(self, root=None, ttl=6 * 3600, budget=300):
-        self.root = root if root is not None else os.path.join(FILES_ROOT, "appdata")
+        # 1.20.9: ohne festen root wird appdata bei jeder Abfrage neu aufgelöst (exklusive Freigabe, share_dir)
+        self.fixed_root = root
+        self.root = root if root is not None else share_dir(os.path.join(FILES_ROOT, "appdata"))
         self.ttl, self.budget = ttl, budget
         self.lock = threading.Lock()
         self.result = None
@@ -206,8 +264,20 @@ class AppdataSizes:
 
     def get(self, wait=0.0):
         """[wait]: so viele Sekunden auf eine frisch gestartete Messung warten (Tests, kleine Ordner)."""
+        if self.fixed_root is None:
+            main = os.path.join(FILES_ROOT, "appdata")
+            root = share_dir(main)
+            if root != self.root:
+                # Review 1.20.9: Freigabe umgestellt (exklusiv ↔ normal): alten Messwert eines anderen Ordners nicht weiter liefern
+                with self.lock:
+                    self.result, self.result_m = None, 0.0
+                self.root = root
         if not os.path.isdir(self.root):
-            return {"available": False, "root": self.root, "measuring": False, "at": 0, "containers": []}
+            res = {"available": False, "root": self.root, "measuring": False, "at": 0, "containers": []}
+            pool = share_pool_missing(os.path.join(FILES_ROOT, "appdata")) if self.fixed_root is None else ""
+            if pool:
+                res["pool_missing"] = pool   # exklusive Freigabe: /mnt/<pool> fehlt im Container (App nennt den Pfad)
+            return res
         with self.lock:
             stale = self.result is None or time.monotonic() - self.result_m >= self.ttl
             if stale and (self.thread is None or not self.thread.is_alive()):
@@ -4492,7 +4562,7 @@ class Today:
 
     def _sab_bases(self):
         # ab 1.20.2: auch Synology («docker») und TrueNAS («apps»), wie die Dienste-Suche (Discover.roots)
-        return [f"{self.root}/{b}" for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
+        return [share_dir(f"{self.root}/{b}") for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
 
     def sab_db(self):
         # Pfad suchen (binhex, linuxserver und Co. legen ihn verschieden ab) und eine Stunde merken.
@@ -4782,6 +4852,8 @@ class Today:
         return {"hours": hours, "items": items[:300], "sources": self.sources(states),
                 # ab 1.20.5: Grund je Quelle (True oder Text), siehe source_states
                 "source_reasons": states,
+                # ab 1.20.9: appdata ist eine exklusive Freigabe, ihr Pool fehlt im Container → Name des Pools, sonst «»
+                "appdata_pool_missing": share_pool_missing(os.path.join(self.root, "appdata")),
                 "summary": {"downloads": counts.get("completed", sum(1 for e in dl if e["level"] == "info")),
                             "failed": failed, "errors": errors, "warnings": warnings,
                             "unread": sum(1 for e in items if e.get("unread")),
@@ -6148,10 +6220,10 @@ class Discover:
             return [r for r in self.explicit if os.path.isdir(r)]
         if DISCOVER_ROOTS:
             return [r for r in DISCOVER_ROOTS if os.path.isdir(r)]
-        main = os.path.join(FILES_ROOT, "appdata")
+        main = share_dir(os.path.join(FILES_ROOT, "appdata"))
         if os.path.isdir(main):
             return [main]
-        return [p for p in (os.path.join(FILES_ROOT, "apps"), os.path.join(FILES_ROOT, "docker")) if os.path.isdir(p)]
+        return [p for p in (share_dir(os.path.join(FILES_ROOT, "apps")), share_dir(os.path.join(FILES_ROOT, "docker"))) if os.path.isdir(p)]
 
     def _walk(self, folder, deadline=None):
         """Breitensuche bis DISCOVER_DEPTH Ebenen: ({dateiname klein: [Pfade, flachste zuerst]}, abgebrochen?, Ordner nicht

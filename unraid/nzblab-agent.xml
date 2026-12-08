@@ -39,7 +39,8 @@ Deutsch: Misst Temperaturen, CPU, Grafikchip, RAM und Plattenzugriffe rund um di
   <CPUset/>
   <DonateText/>
   <DonateLink/>
-  <Changes>1.20.8: the disk prices card is hidden on the browser page, like in the app (no permitted price source for most countries; it used to say "fetching price" forever).
+  <Changes>1.20.9: appdata on an exclusive share (Unraid 6.12+, /mnt/user/appdata is only a link to the pool) is found again: appdata sizes, SABnzbd history and the service search follow the link to /host/mnt/&lt;pool&gt;; if that pool is not mounted, the app and the browser page name the missing path.
+1.20.8: the disk prices card is hidden on the browser page, like in the app (no permitted price source for most countries; it used to say "fetching price" forever).
 1.20.7: a newly added path to the SABnzbd history is picked up after 5 minutes instead of one hour.
 1.20.6: the file index is rebuilt once a day at night (3 am, FILES_AT_HOUR) instead of every 6 hours, so sleeping disks are no longer woken during the day; weekly with FILES_EVERY_HOURS=168.
 1.20.5: 'Today' counts like the app (problems = errors, failed downloads and open warnings; new devices in the home network and already read Unraid notifications are no longer problems), count tiles on the browser page filter the list, clear hints with the exact reason (log switch off, path missing, no log file, log file only readable by root, empty container folder, host name file missing), hint for downloads only when SABnzbd is used, system log also from /var/log/messages (Synology and others), template texts name the host path to enter.
