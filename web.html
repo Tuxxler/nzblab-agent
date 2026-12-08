@@ -1281,9 +1281,12 @@ function renderSys() {
 }
 
 /* ------------------------------------------------------------------ Plattenpreise (optional) */
+const PRICES_SHOWN = false;
 function renderPrices() {
   const p = S.prices;
-  if (!p || !p.available || !p.sizes?.length) { $("priceCard").hidden = true; return; }
+  // 1.20.8 (Tester): Plattenpreise sind wie in der App (seit 2.115) ausgeblendet; Toppreise und Geizhals sind ohne Erlaubnis
+  // abgeschaltet, sonst stand hier endlos «Preis wird geholt». Code bleibt (PRICES_SHOWN = true stellt die Karte wieder her).
+  if (!PRICES_SHOWN || !p || !p.available || !p.sizes?.length) { $("priceCard").hidden = true; return; }
   $("priceCard").hidden = false;
   const cur = p.currency || "CHF";
   $("pricesHead").textContent = (p.sizes.some(s => s.model) ? "Preis deiner Plattenmodelle" : "Günstigstes Angebot je Grösse") + (p.source ? " · " + p.source : "");
@@ -1312,6 +1315,7 @@ function renderAll() {
   renderKpis(); renderDisks(); renderTemps(); renderLoad(); renderCache(); renderLan(); renderSpeed(); renderSys(); renderPill();
 }
 async function loadPrices() {
+  if (!PRICES_SHOWN) return;   // 1.20.8: Karte ausgeblendet, nichts abfragen
   try { S.prices = await api("/api/prices"); renderPrices(); }
   catch (e) { if (e.auth) showLogin("Der Token stimmt nicht mehr."); }
 }

@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.7")
+        self.assertEqual(info["version"], "1.20.8")
         srv.shutdown()
 
 
@@ -5644,7 +5644,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.7")
+            self.assertEqual(info["version"], "1.20.8")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5660,7 +5660,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.7:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.8:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -5741,3 +5741,12 @@ def calendar_ts(y, mo, d, h, mi, s):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Agent1208Test(unittest.TestCase):
+    """1.20.8 (Tester): Plattenpreise auf der Browser-Seite ausgeblendet wie in der App (Code bleibt, Schalter aus)."""
+    def test_preiskarte_aus(self):
+        web = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"); web = open(web, encoding="utf-8").read()
+        self.assertIn("const PRICES_SHOWN = false;", web)
+        self.assertIn('if (!PRICES_SHOWN || !p || !p.available', web)
+        self.assertIn("if (!PRICES_SHOWN) return;", web)
