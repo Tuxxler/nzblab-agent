@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.9")
+        self.assertEqual(info["version"], "1.20.10")
         srv.shutdown()
 
 
@@ -5644,7 +5644,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.9")
+            self.assertEqual(info["version"], "1.20.10")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5660,7 +5660,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.9:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.10:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -5739,6 +5739,11 @@ def calendar_ts(y, mo, d, h, mi, s):
     return calendar.timegm((y, mo, d, h, mi, s))
 
 
+def _read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 class Agent1209ExklusivTest(unittest.TestCase):
     """1.20.9 (Tester): Unraid-«exklusive» Freigabe: /mnt/user/appdata ist ein Symlink auf /mnt/<pool>/appdata, der im Container
     ins Leere zeigt. share_dir lenkt nur Ziele unter /mnt/ auf /host/mnt/<pool>/… oder CACHE_ROOTS um; fehlt der Pool, nennt
@@ -5813,7 +5818,7 @@ class Agent1209ExklusivTest(unittest.TestCase):
             self.assertEqual([c["name"] for c in r["containers"]], ["neu"])
 
     def test_web_hinweis_unabhaengig_von_downloads(self):
-        web = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"), encoding="utf-8").read()
+        web = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"))
         self.assertIn('  if (pool)\n    fehlt.push(["appdata",', web)
 
     def test_normaler_ordner_unveraendert(self):
@@ -5823,12 +5828,107 @@ class Agent1209ExklusivTest(unittest.TestCase):
         self.assertEqual(a.share_pool_missing(p), "")
 
     def test_sab_und_dienste_suche_nutzen_share_dir(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"), encoding="utf-8").read()
+        src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
         self.assertIn('share_dir(f"{self.root}/{b}") for b in ("appdata", "apps", "docker")', src)
         self.assertIn('main = share_dir(os.path.join(FILES_ROOT, "appdata"))', src)
         self.assertIn('"appdata_pool_missing": share_pool_missing(', src)
-        web = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"), encoding="utf-8").read()
+        web = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"))
         self.assertIn("T.appdata_pool_missing", web)
+
+
+class Agent1210IndexExklusivTest(unittest.TestCase):
+    """1.20.10 (Tester): exklusive Unraid-Datenfreigaben (Symlink /mnt/user/<share> → /mnt/<pool>/<share>) kommen in den
+    Datei-Index, die Suche und die Prüfsummen. Nur die oberste Ebene, nur Ziele unter /mnt/ (share_dir); tiefere Symlinks und
+    Ziele ausserhalb bleiben draussen."""
+    def setUp(self):
+        a._SHARE_MEMO.clear()
+        self.d = tempfile.mkdtemp()
+        self.user = os.path.join(self.d, "user")
+        self.cache = os.path.join(self.d, "cache")
+        os.makedirs(os.path.join(self.user, "Filme"))
+        os.makedirs(os.path.join(self.cache, "Fotos", "2026"))
+        with open(os.path.join(self.user, "Filme", "Tenzing.mkv"), "wb") as f:
+            f.write(b"x" * 300)
+        with open(os.path.join(self.cache, "Fotos", "2026", "Urlaub.jpg"), "wb") as f:
+            f.write(b"y" * 200)
+        os.symlink("/mnt/cache/Fotos", os.path.join(self.user, "Fotos"))          # exklusive Freigabe wie bei Unraid
+        secret = os.path.join(self.d, "config")
+        os.makedirs(secret)
+        with open(os.path.join(secret, "token.txt"), "w") as f:
+            f.write("geheim")
+        os.symlink(secret, os.path.join(self.user, "Boese"))                       # Ziel ausserhalb /mnt → nie folgen
+        os.symlink(secret, os.path.join(self.cache, "Fotos", "tief"))              # tiefer Symlink → wie bisher nie folgen
+        self.cfg = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        shutil.rmtree(self.cfg, ignore_errors=True)
+
+    def build(self):
+        ix = a.FileIndex(os.path.join(self.cfg, "files.db"), root=self.user, exclude=set())
+        ix.build()
+        return ix
+
+    def test_exklusive_freigabe_im_index(self):
+        with patch.object(a, "CACHE_ROOTS", [self.cache]):
+            ix = self.build()
+            self.assertEqual(ix.alias, {"Fotos": os.path.join(self.cache, "Fotos")})
+            r = ix.search("urlaub")
+            self.assertEqual([x["path"] for x in r], ["Fotos/2026/Urlaub.jpg"])
+            self.assertEqual(r[0]["size"], 200)
+            self.assertTrue(ix.search("fotos")[0]["dir"])
+            self.assertEqual(ix.search("tenzing")[0]["path"], "Filme/Tenzing.mkv")
+            self.assertEqual(ix.search("token"), [])                               # weder «Boese» noch «tief» durchsucht
+
+    def test_pruefsumme_auf_dem_pool(self):
+        with patch.object(a, "CACHE_ROOTS", [self.cache]):
+            ix = self.build()
+            st = os.stat(os.path.join(self.cache, "Fotos", "2026", "Urlaub.jpg"))
+            ix._hash_run([("Fotos/2026/Urlaub.jpg", 200, int(st.st_mtime))])
+            h = ix.db.execute("SELECT h FROM hashes WHERE p=?", ("Fotos/2026/Urlaub.jpg",)).fetchone()[0]
+            self.assertNotEqual(h, "!")
+            # Pfad, der über das Ziel hinaus will, wird nicht gelesen
+            with self.assertRaises(OSError):
+                a.partial_hash(ix._abs("Fotos/tief/token.txt"), 6, ix._base("Fotos/tief/token.txt"))
+
+    def test_ziel_unter_mnt_user_nicht_doppelt(self):
+        # Review 1.20.10: /mnt/user/Kopie → /mnt/user/Filme wäre jede Datei doppelt (und ihr eigenes Duplikat)
+        os.symlink("/mnt/user/Filme", os.path.join(self.user, "Kopie"))
+        with patch.object(a, "CACHE_ROOTS", [self.cache]), patch.object(a, "_share_targets", lambda p: [os.path.join(self.user, "Filme")]):
+            ix = self.build()
+            self.assertNotIn("Kopie", ix.alias)
+            self.assertEqual([x["path"] for x in ix.search("tenzing")], ["Filme/Tenzing.mkv"])
+
+    def test_anderer_name_umgeht_ausschluss_nicht(self):
+        # Review 1.20.10: «ad2» → /mnt/cache/appdata darf FILES_EXCLUDE (appdata) nicht umgehen
+        os.makedirs(os.path.join(self.cache, "appdata", "nzblab-agent"))
+        with open(os.path.join(self.cache, "appdata", "nzblab-agent", "token.txt"), "w") as f:
+            f.write("geheim")
+        os.symlink("/mnt/cache/appdata", os.path.join(self.user, "ad2"))
+        os.symlink("/mnt/cache/appdata", os.path.join(self.user, "appdata"))
+        with patch.object(a, "CACHE_ROOTS", [self.cache]):
+            ix = a.FileIndex(os.path.join(self.cfg, "files.db"), root=self.user, exclude={"appdata"})
+            ix.build()
+            self.assertNotIn("ad2", ix.alias)
+            self.assertNotIn("appdata", ix.alias)
+            self.assertEqual(ix.search("token"), [])
+
+    def test_neustart_ohne_pool_merkt_kein_fehler(self):
+        # Review 1.20.10: nach Neustart ohne Index-Lauf und ohne Pool keine «!»-Prüfsumme für immer speichern
+        with patch.object(a, "CACHE_ROOTS", [self.cache]):
+            self.build()
+        ix2 = a.FileIndex(os.path.join(self.cfg, "files.db"), root=self.user, exclude=set())
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]):
+            a._SHARE_MEMO.clear()
+            ix2._hash_run([("Fotos/2026/Urlaub.jpg", 200, 0)])
+        self.assertIsNone(ix2.db.execute("SELECT h FROM hashes WHERE p=?", ("Fotos/2026/Urlaub.jpg",)).fetchone())
+
+    def test_ohne_pool_wie_bisher(self):
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]):
+            ix = self.build()
+            self.assertEqual(ix.alias, {})
+            self.assertEqual(ix.search("urlaub"), [])
+            self.assertEqual(ix.search("tenzing")[0]["path"], "Filme/Tenzing.mkv")
 
 
 if __name__ == "__main__":

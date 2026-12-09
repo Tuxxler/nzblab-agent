@@ -571,6 +571,7 @@ Lidarr, Readarr, Whisparr and other services are not reported.
   `data`) no longer counts
 - symlinks are never followed (neither folders nor files: `O_NOFOLLOW`), only regular files up to 1 MB
 - one exception from 1.20.9: if the root folder itself (`appdata`, `apps`, `docker` under `/host/mnt/user`) is an Unraid exclusive share, i.e. a link to `/mnt/<pool>/…`, the agent uses `/host/mnt/<pool>/…` or a `CACHE_ROOTS` entry instead (only targets below `/mnt/`, never other paths)
+- from 1.20.10 the same applies to data shares at the top level of `/host/mnt/user` in the file index (search, sizes, duplicates); deeper symlinks are still never followed
 - XML with `DOCTYPE`/`ENTITY` is not evaluated; keys only if they look like a key (16–128 characters
   `A-Z a-z 0-9 _ - + / =`)
 - the answer contains only these fields, no other file contents (passwords, Plex token, Usenet credentials stay where they are), no

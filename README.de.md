@@ -581,6 +581,7 @@ Lidarr, Readarr, Whisparr und andere Dienste werden nicht gemeldet.
   `data`) zählt nicht mehr
 - Symlinks werden nie verfolgt (Ordner nicht, Dateien nicht: `O_NOFOLLOW`), nur normale Dateien bis 1 MB
 - eine Ausnahme ab 1.20.9: Ist der Wurzelordner selbst (`appdata`, `apps`, `docker` unter `/host/mnt/user`) eine exklusive Unraid-Freigabe, also ein Verweis auf `/mnt/<pool>/…`, nimmt der Agent `/host/mnt/<pool>/…` oder einen Eintrag aus `CACHE_ROOTS` (nur Ziele unter `/mnt/`, nie andere Pfade)
+- ab 1.20.10 gilt dasselbe für Datenfreigaben ganz oben in `/host/mnt/user` im Datei-Index (Suche, Grössen, Duplikate); tiefer liegende Symlinks werden weiterhin nie verfolgt
 - XML mit `DOCTYPE`/`ENTITY` wird nicht ausgewertet; Schlüssel nur, wenn sie wie ein Schlüssel aussehen (16–128 Zeichen
   `A-Z a-z 0-9 _ - + / =`)
 - Antwort nur mit diesen Feldern, keine anderen Dateiinhalte (Passwörter, Plex-Token, Usenet-Zugänge bleiben liegen), kein

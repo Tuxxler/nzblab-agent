@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.9"
+VERSION = "1.20.10"
 
 
 def env_num(name, default, kind=int):
@@ -1583,9 +1583,57 @@ class FileIndex:
         self._calc = {}                    # Name -> laufender Rechen-Thread
         self._calc_guard = threading.Lock()
         self._build_guard = threading.Lock()  # ab 1.16.1 (Audit Restteile): nie zwei Index-Läufe gleichzeitig
+        self.alias = {}                     # ab 1.20.10: exklusive Freigaben {Name: Ordner auf dem Pool}, je Index-Lauf neu
 
     def available(self):
         return os.path.isdir(self.root)
+
+    def _shares(self):
+        """1.20.10 (Tester): exklusive Unraid-Freigaben ganz oben (Symlink /mnt/user/<share> → /mnt/<pool>/<share>) als
+        {Name: Ordner unter /host/mnt/<pool> oder CACHE_ROOTS}. Nur die oberste Ebene, nur über share_dir (Ziele unter /mnt/,
+        realpath unter /host/mnt oder CACHE_ROOTS); tiefer gelegene Symlinks bleiben wie bisher draussen."""
+        out, seen = {}, set()
+        try:
+            names = sorted(os.listdir(self.root))[:500]
+        except OSError:
+            return out
+        root_real = os.path.realpath(self.root)
+        for n in names:
+            p = os.path.join(self.root, n)
+            if n.startswith(".") or top_excluded(n, self.exclude) or not os.path.islink(p):
+                continue
+            # Review 1.20.10: nur das echte Unraid-Muster /mnt/<pool>/<gleicher Name>, nie /mnt/user(0) (sonst doppelt gezählt
+            # und jede Datei ihr eigenes Duplikat) und nie ein anderer Name (sonst liesse sich FILES_EXCLUDE, z. B. appdata, umgehen)
+            try:
+                parts = os.path.normpath(os.readlink(p)).split("/")
+            except OSError:
+                continue
+            if len(parts) != 4 or parts[1] != "mnt" or parts[2] in ("user", "user0") or parts[3] != n:
+                continue
+            t = share_dir(p)
+            if t == p or not os.path.isdir(t):
+                continue
+            real = os.path.realpath(t)
+            if real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep) or real in seen \
+                    or top_excluded(os.path.basename(real), self.exclude):
+                continue
+            seen.add(real)
+            out[n] = t
+        return out
+
+    def _abs(self, rel, alias=None):
+        """Pfad im Container für [rel] (relativ zum Index): exklusive Freigaben über ihr Ziel auf dem Pool."""
+        alias = self.alias if alias is None else alias
+        top, _, rest = rel.partition("/")
+        if top in alias:
+            return os.path.join(alias[top], rest) if rest else alias[top]
+        return os.path.join(self.root, rel)
+
+    def _base(self, rel, alias=None):
+        """Wurzel, innerhalb der [rel] liegen muss (Schutz von partial_hash): die Freigabe auf dem Pool oder self.root."""
+        alias = self.alias if alias is None else alias
+        top = rel.partition("/")[0]
+        return alias.get(top, self.root)
 
     def meta(self, k, default=None):
         with self.lock:
@@ -1613,23 +1661,37 @@ class FileIndex:
                 self.db.execute("CREATE TABLE files_new (p TEXT PRIMARY KEY, name TEXT, dir INTEGER, size INTEGER, mtime INTEGER)")
             batch = []
             sizes = {}   # Ordner (relativ, "" = alles) -> [Bytes, Dateien], aufsummiert über alle Unterordner
+            alias = self._shares()
             stack = [""]
             while stack:
                 rel = stack.pop()
                 try:
-                    entries = list(os.scandir(os.path.join(self.root, rel)))
+                    # Review 1.20.10: Ordner mit O_NOFOLLOW öffnen; wird er zwischen lstat und Lesen durch einen Symlink ersetzt,
+                    # schlägt das Öffnen fehl statt dem Link zu folgen (ganz oben bei exklusiven Freigaben: Ziel auf dem Pool)
+                    fd = os.open(self._abs(rel, alias), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+                    try:
+                        # DirEntry.stat() braucht bei scandir(fd) den offenen Ordner: Werte jetzt lesen, dann schliessen
+                        entries = []
+                        for e in os.scandir(fd):
+                            try:
+                                entries.append((e.name, e.is_dir(follow_symlinks=False), e.stat(follow_symlinks=False)))
+                            except OSError:
+                                continue
+                    finally:
+                        os.close(fd)
                 except OSError:
                     continue
-                for e in entries:
-                    if (not rel and top_excluded(e.name, self.exclude)) or e.name in FILES_SKIP:
+                for name, is_dir, st in entries:
+                    if (not rel and top_excluded(name, self.exclude)) or name in FILES_SKIP:
                         continue
-                    p = f"{rel}/{e.name}" if rel else e.name
+                    p = f"{rel}/{name}" if rel else name
                     try:
-                        is_dir = e.is_dir(follow_symlinks=False)
-                        st = e.stat(follow_symlinks=False)
+                        if not rel and name in alias:
+                            # exklusive Freigabe: als Ordner zählen, Werte vom Ziel auf dem Pool
+                            is_dir, st = True, os.stat(alias[name])
                     except OSError:
                         continue
-                    batch.append((p, e.name, 1 if is_dir else 0, 0 if is_dir else st.st_size, int(st.st_mtime)))
+                    batch.append((p, name, 1 if is_dir else 0, 0 if is_dir else st.st_size, int(st.st_mtime)))
                     if is_dir:
                         stack.append(p)
                         sizes.setdefault(p, [0, 0])
@@ -1687,6 +1749,7 @@ class FileIndex:
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES ('previous', ?)", (prev[0] if prev else "0",))
                 self.db.execute("DROP TABLE IF EXISTS files")
                 self.db.execute("ALTER TABLE files_new RENAME TO files")
+                self.alias = alias               # 1.20.10: gilt ab jetzt für die Prüfsummen dieses Index
                 self.db.execute("CREATE INDEX IF NOT EXISTS files_size ON files (dir, size)")
                 self.db.execute("DROP TABLE IF EXISTS dirsize")
                 self.db.execute("CREATE TABLE dirsize (p TEXT PRIMARY KEY, parent TEXT, name TEXT, size INTEGER, files INTEGER)")
@@ -1935,9 +1998,14 @@ class FileIndex:
         try:
             self.hash_error = None
             done = []
+            alias = self.alias or self._shares()   # nach einem Neustart des Agenten noch ohne Index-Lauf
             for p, size, mtime in items:
+                top, sep, _ = p.partition("/")
+                if sep and top not in alias and os.path.islink(os.path.join(self.root, top)):
+                    continue   # Review 1.20.10: Pool gerade nicht da → später nochmals, nicht für immer «nicht lesbar» merken
                 try:
-                    h = partial_hash(os.path.join(self.root, p), size, self.root)
+                    # 1.20.10: exklusive Freigabe → Datei auf dem Pool, Schutz «nur innerhalb der Freigabe» gegen deren Ziel
+                    h = partial_hash(self._abs(p, alias), size, self._base(p, alias))
                 except OSError:
                     h = "!"
                 done.append((p, size, mtime, h))
@@ -5648,7 +5716,7 @@ def scan_backups(explicit=None, auto_roots=None, max_depth=3, budget=2000, deadl
                           "source": "unknown", "found_by": "path"})
     for root in auto_roots or []:
         for share in sorted(_listdir(root))[:200]:
-            p = os.path.join(root, share)
+            p = share_dir(os.path.join(root, share))   # 1.20.10: exklusive Freigabe → Ordner auf dem Pool
             if os.path.isdir(p) and not share.startswith(".") and not top_excluded(share, FILES_EXCLUDE - {"appdata"}):
                 visit(p, 0, "auto", True)
     return found
