@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.11"
+VERSION = "1.20.12"
 
 
 def env_num(name, default, kind=int):
@@ -460,6 +460,49 @@ HASH_PART = 1024 * 1024
 # Medien-Bestand (ab 1.8.0): Ordnernamen der Film- und Serien-Ordner (Ebene 1 oder 2 der Freigaben), Video-Endungen
 MOVIE_ROOTS = {"filme", "movies", "film"}
 SERIES_ROOTS = {"serien", "series", "tv", "shows"}
+# 1.20.12: Namen robuster (ohne Gross/Klein, Leer-/Binde-/Unter-/Punkte egal: «TV Shows», «tv-shows», «Movies 4K», «4K Filme»,
+# «Spielfilme», «Kinderfilme», «Anime» = Serien, «Anime Movies» = Filme). Bewusst nicht: «Dokus» (Filme und Serien gemischt,
+# Folgen-Lücken wären falsch; dafür MEDIA_SERIES_DIRS/MEDIA_MOVIE_DIRS), «Filmmusik», «Musik». Tiefe bis Ebene 3 (TRaSH: data/media/movies).
+_MEDIA_PRE = r"(?:4k|uhd|hd|kids|kinder|anime)?"
+_MEDIA_POST = r"(?:4k|uhd|hd|2160p|1080p)?"
+MOVIE_NAME_RE = re.compile(rf"^{_MEDIA_PRE}(?:movies?|filme?|spielfilme|kinofilme){_MEDIA_POST}$")
+SERIES_NAME_RE = re.compile(rf"^{_MEDIA_PRE}(?:tv(?:shows|series|serien)?|shows|series|serien?|anime){_MEDIA_POST}$")
+MEDIA_DEPTH = 3
+# Review 1.20.12: Download-Ordner sind kein Bestand (TRaSH: data/torrents/movies, data/usenet/tv; Downloads/complete/movies)
+MEDIA_SKIP_PARTS = {"torrents", "torrent", "usenet", "downloads", "download", "complete", "completed", "incomplete",
+                    "sabnzbd", "nzbget", "qbittorrent", "transmission", "deluge"}
+MEDIA_PARENTS = {"media", "medien"}   # Ebene 3 immer nur unter diesem Elternordner, sonst nur ohne Treffer der Art auf Ebene 1–2
+
+
+def media_kind(name):
+    """1.20.12: «movie», «series» oder None für einen Ordnernamen (ohne Gross/Klein, Leer-/Binde-/Unterstriche/Punkte egal)."""
+    n = re.sub(r"[\s._-]+", "", (name or "").lower())
+    if n in MOVIE_ROOTS or MOVIE_NAME_RE.match(n):
+        return "movie"
+    if n in SERIES_ROOTS or SERIES_NAME_RE.match(n):
+        return "series"
+    return None
+
+
+def media_dirs_env(name, root=None):
+    """1.20.12: MEDIA_MOVIE_DIRS / MEDIA_SERIES_DIRS (Komma, Pfade relativ zur Index-Wurzel). Ein absoluter Pfad unter der
+    Index-Wurzel wird relativ gemacht; «..» und leere Einträge zählen nicht. None = nicht gesetzt (automatisch erkennen)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    base = (root or FILES_ROOT).rstrip("/")
+    out = []
+    for x in raw.split(","):
+        x = x.strip()
+        if base and (x == base or x.startswith(base + "/")):
+            x = x[len(base):]
+        parts = [q for q in x.strip("/").split("/") if q and q != "."]
+        if not parts or ".." in parts:
+            continue
+        x = "/".join(parts)
+        if x not in out:
+            out.append(x)
+    return out
 VIDEO_EXT = ("mkv", "mp4", "avi", "m4v", "ts", "iso")
 VIDEO_SQL = "(" + " OR ".join(f"name LIKE '%.{e}'" for e in VIDEO_EXT) + ")"
 # WireGuard-Konfiguration von Unraid (nur für Peer-Namen, optional nur lesend eingebunden)
@@ -2207,25 +2250,70 @@ class FileIndex:
                 failed = self._calc_failed("inventory", key)
                 if failed:
                     raise CalcError(f"Bestandsliste fehlgeschlagen ({failed})")
-                return self.building_reply({"movies": [], "series": [], "new": {"movies": [], "episodes": []}})
+                return self.building_reply({"movies": [], "series": [], "new": {"movies": [], "episodes": []}, "roots": []})
         return dict(c["value"], building=False, computed_at=c["computed_at"])
+
+    def _media_roots(self):
+        """1.20.12: Film-/Serien-Wurzeln [(pfad, art, auto, [innere Wurzeln, die nicht mitgezählt werden], vorhanden)].
+        Aufruf unter self.lock.
+        Automatisch: Ordner bis Ebene MEDIA_DEPTH mit erkanntem Namen; ein Ordner innerhalb einer schon erkannten Wurzel zählt nicht
+        doppelt («TV/Shows», «Movies/4K Movies»). MEDIA_MOVIE_DIRS bzw. MEDIA_SERIES_DIRS gesetzt = für diese Art nur diese Ordner;
+        liegt ein solcher Ordner in einer anderen Wurzel, wird er dort ausgenommen (eigene Angabe geht vor)."""
+        manual = {"movie": media_dirs_env("MEDIA_MOVIE_DIRS", self.root), "series": media_dirs_env("MEDIA_SERIES_DIRS", self.root)}
+        depth_like = "%/" * MEDIA_DEPTH + "%"
+        dirs = sorted(r[0] for r in self.db.execute("SELECT p FROM files WHERE dir=1 AND p NOT LIKE ?", (depth_like,)).fetchall())
+        auto = []
+        for d in dirs:
+            parts = d.split("/")
+            k = media_kind(parts[-1])
+            if k and manual[k] is None and not any(q.lower() in MEDIA_SKIP_PARTS for q in parts):
+                auto.append((d, k))
+        shallow = {k for d, k in auto if d.count("/") < 2}
+        auto = [(d, k) for d, k in auto
+                if d.count("/") < 2 or d.split("/")[-2].lower() in MEDIA_PARENTS or k not in shallow]
+        man = []
+        for k in ("movie", "series"):
+            for d in manual[k] or []:
+                if not any(d == o for o, _ in man):
+                    man.append((d, k))
+        man_paths = [d for d, _ in man]
+        # automatische Wurzel fällt weg, wenn sie in einer anderen automatischen oder einer eigenen Angabe derselben Art liegt
+        # oder gleich einer eigenen Angabe ist (in einer eigenen Angabe der anderen Art: eigene Wurzel, dort ausgenommen)
+        auto = [(d, k) for d, k in auto
+                if d not in man_paths and not any(d.startswith(o + "/") for o, _ in auto)
+                and not any(d.startswith(o + "/") and k == ok for o, ok in man)]
+        # eigene Angabe innerhalb einer eigenen Angabe derselben Art: wie «TV/Shows» nicht doppelt (andere Art: eigene Wurzel,
+        # im äusseren Ordner ausgenommen, z. B. Filme «Kino» mit Serien «Kino/Dokus»)
+        man = [(d, k) for d, k in man if not any(d.startswith(o + "/") and k == ok for o, ok in man)]
+        have = set(dirs)
+        out = []
+        kept = [(d, k, True) for d, k in auto] + [(d, k, False) for d, k in man]
+        for d, k, au in kept:
+            inner = [o for o, _k, _a in kept if o.startswith(d + "/")]
+            ex = au or d in have or bool(self.db.execute("SELECT 1 FROM files WHERE p=? AND dir=1", (d,)).fetchone())
+            out.append((d, k, au, inner, ex))
+        return out
 
     def _inventory_compute(self):
         """Rechnet den Bestand. Unter self.lock werden nur die Zeilen gelesen (eine Momentaufnahme), verarbeitet wird danach."""
         with self.lock:
             last, previous = self._index_key_locked()
-            dirs = [r[0] for r in self.db.execute("SELECT p FROM files WHERE dir=1 AND p NOT LIKE '%/%/%'").fetchall()]
-            roots = [(d, "movie" if d.rsplit("/", 1)[-1].lower() in MOVIE_ROOTS else "series") for d in sorted(dirs)
-                     if d.rsplit("/", 1)[-1].lower() in MOVIE_ROOTS | SERIES_ROOTS]
-            # «TV/Shows» nicht doppelt zählen, wenn «TV» schon ein Serien-Ordner ist
-            roots = [(d, k) for d, k in roots if not any(d.startswith(o + "/") for o, _ in roots)]
+            roots = self._media_roots()
             snap = []
-            for root, kind in roots:
-                like = root.replace("%", "\\%").replace("_", "\\_") + "/%"
+            for root, kind, _auto, inner, _ex in roots:
+                # Review 1.20.12: Bereich statt LIKE (nutzt den Primärschlüssel und unterscheidet Gross/Klein: «Filme» ≠ «filme»);
+                # «0» ist das Zeichen nach «/», also alles unter «root/»
+                excl = "".join(" AND NOT (f.p >= ? AND f.p < ?)" for _ in inner)
+                args = [root + "/", root + "0"]
+                for i in inner:
+                    args += [i + "/", i + "0"]
                 snap.append((root, kind, self.db.execute(
                     f"SELECT f.p, f.name, f.size, i.p IS NULL FROM files f LEFT JOIN inv_prev i ON i.p=f.p "
-                    f"WHERE f.dir=0 AND f.p LIKE ? ESCAPE '\\' AND {VIDEO_SQL.replace('name', 'f.name')}", (like,)).fetchall()))
-        out = {"last": last, "previous": previous, "movies": [], "series": [], "new": {"movies": [], "episodes": []}}
+                    f"WHERE f.p >= ? AND f.p < ? AND f.dir=0 AND {VIDEO_SQL.replace('name', 'f.name')}{excl}", args).fetchall()))
+        out = {"last": last, "previous": previous, "movies": [], "series": [], "new": {"movies": [], "episodes": []},
+               # 1.20.12: wo gesucht wurde (relativ zur Index-Wurzel); auto=false = aus MEDIA_MOVIE_DIRS/MEDIA_SERIES_DIRS
+               "roots": [dict({"path": r, "kind": k, "auto": au}, **({} if au else {"exists": ex}))
+                         for r, k, au, _i, ex in roots]}
         for root, kind, rows in snap:
             items = {}
             for p, name, size, is_new in rows:
@@ -2255,6 +2343,21 @@ class FileIndex:
         out["new"]["movies"] = out["new"]["movies"][:500]
         out["new"]["episodes"] = out["new"]["episodes"][:1000]
         return (last, previous), out
+
+
+def sab_admin_dir(text):
+    """1.20.12: Wert von «admin_dir» im Abschnitt [misc] einer sabnzbd.ini (Anführungszeichen weg), sonst «»."""
+    sec = ""
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if t.startswith("["):
+            sec = t.strip("[] ").lower()
+            continue
+        if sec == "misc":
+            m = re.match(r"admin_dir\s*=\s*(.*)$", t)
+            if m:
+                return m.group(1).strip().strip("\"'").strip()[:512]
+    return ""
 
 
 def partial_hash(path, size, root=None):
@@ -4806,13 +4909,15 @@ class Today:
         t, path, seen = self._sab
         if time.time() - t < (300 if (seen and not path) else 3600):
             return path
-        path = None
-        for base in self._sab_bases():
+        path, blocked = self._sab_admin_dir_db()
+        for base in ([] if path else self._sab_bases()):
             real_base = os.path.realpath(base)
             # ohne Gross/Klein («SABnzbd», «Sabnzbd», «sabnzbd»), wie _sab_seen; Symlinks, die aus dem Ordner hinausführen, zählen nie
             for pat in ("*[sS][aA][bB]*/admin/history1.db", "*[sS][aA][bB]*/*/admin/history1.db", "*[sS][aA][bB]*/*/*/admin/history1.db"):
                 for h in sorted(glob.glob(f"{base}/{pat}", recursive=False)):
-                    if os.path.realpath(h).startswith(real_base + os.sep):
+                    rh = os.path.realpath(h)
+                    # Review 1.20.12: eigener admin_dir gesetzt, aber nicht auflösbar → kein Ersatz aus altem admin/ dieses SAB-Ordners
+                    if rh.startswith(real_base + os.sep) and not any(rh.startswith(b + os.sep) for b in blocked):
                         path = h
                         break
                 if path:
@@ -4822,6 +4927,55 @@ class Today:
         self._sab_dir = "" if path else self._sab_folder()
         self._sab = (time.time(), path, path is not None or bool(self._sab_dir) or self._sab_seen())
         return path
+
+    SAB_INI_MAX = 262144
+
+    def _sab_admin_dir_db(self):
+        """1.20.12: eigener Admin-Ordner. Liegt in einem Ordner «*sab*» (Ebene 1–3) eine sabnzbd.ini mit «admin_dir» im Abschnitt
+        [misc], diesen Ordner relativ zur INI auflösen; absolute Container-Pfade (z. B. /config/admin) über ihre hinteren Teile
+        (admin, …) innerhalb des SAB-Ordners. Nur innerhalb des obersten SAB-Ordners (realpath), INI höchstens 256 KB, nur dieser
+        eine Wert wird gelesen (nichts aus der INI verlässt den Agenten). Gibt (Pfad oder None, gesperrte SAB-Ordner) zurück:
+        gesperrt = admin_dir vom Standard verschieden, aber nicht auflösbar (dann dort keine übliche Suche, Grund «no_history»)."""
+        blocked = []
+        for base in self._sab_bases():
+            real_base = os.path.realpath(base)
+            for top in sorted(h for h in glob.glob(f"{base}/*[sS][aA][bB]*") if os.path.isdir(h)):
+                real_top = os.path.realpath(top)
+                if not real_top.startswith(real_base + os.sep):
+                    continue
+                for pat in ("sabnzbd.ini", "*/sabnzbd.ini", "*/*/sabnzbd.ini"):
+                    for ini in sorted(glob.glob(f"{glob.escape(top)}/{pat}")):
+                        if not os.path.isfile(ini) or not os.path.realpath(ini).startswith(real_top + os.sep):
+                            continue
+                        val = sab_admin_dir(read_head(ini, self.SAB_INI_MAX))
+                        hit = self._sab_resolve_admin(val, os.path.dirname(ini), real_top)
+                        if hit:
+                            return hit, blocked
+                        if val and not self._sab_admin_default(val) and real_top not in blocked:
+                            blocked.append(real_top)
+        return None, blocked
+
+    @staticmethod
+    def _sab_admin_default(val):
+        """Standardwert von admin_dir: «admin» (relativ) bzw. der Container-Pfad «/config/admin»."""
+        v = re.sub(r"[\\/]+", "/", val.strip()).rstrip("/").lower()
+        return v in ("admin", "./admin", "/config/admin")
+
+    @staticmethod
+    def _sab_resolve_admin(val, ini_dir, real_top):
+        if not val:
+            return None
+        if os.path.isabs(val) or re.match(r"^[A-Za-z]:[\\/]", val):
+            parts = [q for q in re.split(r"[\\/]+", val) if q and not q.endswith(":")]
+            # hintere Teile, längster zuerst: /config/admin → admin; /data/sab/admin → sab/admin, admin; /config allein → INI-Ordner
+            cands = ["/".join(parts[i:]) for i in range(1, len(parts))][-6:] if len(parts) > 1 else [""]
+        else:
+            cands = [val.replace("\\", "/")]
+        for c in dict.fromkeys(cands):
+            h = os.path.join(ini_dir, c, "history1.db")
+            if os.path.isfile(h) and os.path.realpath(h).startswith(real_top + os.sep):
+                return h
+        return None
 
     def _sab_folder(self):
         """1.20.11: Name des ersten Ordners «*sabnzbd*» (ohne Gross/Klein) in appdata, apps oder docker, sonst «». Nur der Name."""
@@ -4982,7 +5136,8 @@ class Today:
             return []
         try:
             # Nur lesen, aber ohne «immutable»: SABnzbd schreibt laufend hinein, sonst wären die Werte veraltet
-            db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+            # Review 1.20.12: Pfad für die URI maskieren («?», «#», «%» im Ordnernamen)
+            db = sqlite3.connect(f"file:{urllib.parse.quote(path, safe='/')}?mode=ro", uri=True, timeout=2)
             rows = db.execute("SELECT completed, name, category, status, bytes, fail_message FROM history "
                               "WHERE completed >= ? ORDER BY completed DESC LIMIT 200", (since,)).fetchall()
             # Zählen ohne Grenze (bei vielen Downloads pro Woche waren es sonst höchstens 200)

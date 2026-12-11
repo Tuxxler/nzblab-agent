@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.11")
+        self.assertEqual(info["version"], "1.20.12")
         srv.shutdown()
 
 
@@ -1693,7 +1693,7 @@ class Precompute113Test(unittest.TestCase):
             self.assertFalse(inv["building"])
             self.assertGreater(inv["computed_at"], 0)
             self.assertEqual([m["title"] for m in inv["movies"]], ["X"])
-            self.assertEqual(set(inv) - {"building", "computed_at"}, {"last", "previous", "movies", "series", "new"})
+            self.assertEqual(set(inv) - {"building", "computed_at"}, {"last", "previous", "movies", "series", "new", "roots"})
             self.assertFalse(dup["building"])
             self.assertEqual(dup["groups"], [])
             for k in ("last", "running", "groups", "wasted", "checked_groups", "candidate_groups", "pending", "min_mb", "error"):
@@ -5664,7 +5664,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.11")
+            self.assertEqual(info["version"], "1.20.12")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5680,7 +5680,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.11:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.12:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -6175,3 +6175,171 @@ class Agent1208Test(unittest.TestCase):
         self.assertIn("const PRICES_SHOWN = false;", web)
         self.assertIn('if (!PRICES_SHOWN || !p || !p.available', web)
         self.assertIn("if (!PRICES_SHOWN) return;", web)
+
+
+class Agent1212Test(unittest.TestCase):
+    """1.20.12: Film-/Serienordner robuster erkennen (Namen, Ebene 3, MEDIA_*_DIRS, «roots») und SABnzbd mit eigenem admin_dir."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.root = os.path.join(self.d, "root")
+
+    def put(self, rel, data=b"x"):
+        write(os.path.join(self.root, rel), data.decode() if isinstance(data, bytes) else data)
+
+    def inv(self, env=None):
+        ix = a.FileIndex(os.path.join(self.d, "i.db"), root=self.root, exclude=set())
+        ix.build()
+        with patch.dict(os.environ, env or {}, clear=False):
+            for k in ("MEDIA_MOVIE_DIRS", "MEDIA_SERIES_DIRS"):
+                if k not in (env or {}):
+                    os.environ.pop(k, None)
+            return ix._inventory_compute()[1]
+
+    def test_namen(self):
+        for n in ("Filme", "movies", "Movie", "Movies 4K", "movies-4k", "4K Movies", "4K_Filme", "Spielfilme", "Kinderfilme",
+                  "Kids Movies", "Anime Movies", "UHD.Movies"):
+            self.assertEqual(a.media_kind(n), "movie", n)
+        for n in ("TV", "TV Shows", "tv-shows", "TVShows", "tv_series", "Serien", "Serie", "Shows", "Anime", "Serien 4K", "Kids TV"):
+            self.assertEqual(a.media_kind(n), "series", n)
+        for n in ("Filmmusik", "Musik", "Dokus", "Dokumentationen", "Films of 1990", "Moviestar", "Showcase", "tvheadend", "Animation", ""):
+            self.assertIsNone(a.media_kind(n), n)
+
+    def test_trash_ebene_3_und_roots(self):
+        self.put("data/media/movies/Film A (2010)/Film A (2010).mkv")
+        self.put("data/media/tv/Serie B (2020)/Season 1/Serie B - S01E01.mkv")
+        self.put("data/media/tv/Shows/Irgendwas/x - S01E01.mkv")            # in «tv»: nicht als eigene Wurzel
+        self.put("data/media/movies/4K Movies/Film C (2011)/c.mkv")         # in «movies»: nicht doppelt
+        self.put("a/b/c/Movies/Zu tief (2000)/z.mkv")                        # Ebene 4: nicht automatisch
+        inv = self.inv()
+        self.assertEqual(inv["roots"], [{"path": "data/media/movies", "kind": "movie", "auto": True},
+                                        {"path": "data/media/tv", "kind": "series", "auto": True}])
+        self.assertEqual(sorted(m["folder"] for m in inv["movies"]), ["data/media/movies/4K Movies", "data/media/movies/Film A (2010)"])
+        self.assertEqual(sorted(s["title"] for s in inv["series"]), ["Serie B", "Shows"])
+
+    def test_alte_ebene_bleibt(self):
+        self.put("Media/Filme/X (1999)/x.mkv")
+        self.put("TV Shows/Y (2001)/y - S01E01.mkv")
+        inv = self.inv()
+        self.assertEqual([(r["path"], r["kind"]) for r in inv["roots"]], [("Media/Filme", "movie"), ("TV Shows", "series")])
+        self.assertEqual(len(inv["movies"]), 1)
+        self.assertEqual(len(inv["series"]), 1)
+
+    def test_eigene_ordner(self):
+        self.put("Medien/Kino/Film A (2010)/a.mkv")
+        self.put("Medien/Kino/Dokus/Doku Serie/Doku Serie - S01E01.mkv")
+        self.put("Filme/Auto (2000)/auto.mkv")
+        self.put("Serien/Auto Serie/auto - S01E01.mkv")
+        inv = self.inv({"MEDIA_MOVIE_DIRS": " /Medien/Kino/ , ../etc, Fehlt/Weg", "MEDIA_SERIES_DIRS": "Medien/Kino/Dokus"})
+        roots = {r["path"]: r for r in inv["roots"]}
+        self.assertEqual(set(roots), {"Medien/Kino", "Fehlt/Weg", "Medien/Kino/Dokus"})   # automatische Filme/Serien aus
+        self.assertEqual(roots["Medien/Kino"], {"path": "Medien/Kino", "kind": "movie", "auto": False, "exists": True})
+        self.assertFalse(roots["Fehlt/Weg"]["exists"])
+        self.assertEqual(roots["Medien/Kino/Dokus"]["kind"], "series")
+        self.assertEqual([m["title"] for m in inv["movies"]], ["Film A"])           # Dokus nicht als Film gezählt
+        self.assertEqual([s["title"] for s in inv["series"]], ["Doku Serie"])
+        # nur Filme gesetzt: Serien weiter automatisch; absoluter Pfad unter der Index-Wurzel wird relativ
+        inv = self.inv({"MEDIA_MOVIE_DIRS": os.path.join(self.root, "Medien/Kino")})
+        self.assertEqual([(r["path"], r["auto"]) for r in inv["roots"]], [("Serien", True), ("Medien/Kino", False)])
+        self.assertNotIn(self.d, json.dumps(inv))                                   # keine absoluten Pfade an die App
+        # eigene Filme «Medien», darin automatisch erkannte Serien: Serien bleiben Serien, nicht als Film gezählt
+        self.put("Medien/Serien/S (2001)/s - S01E01.mkv")
+        inv = self.inv({"MEDIA_MOVIE_DIRS": "Medien"})
+        self.assertIn({"path": "Medien/Serien", "kind": "series", "auto": True}, inv["roots"])
+        self.assertNotIn("Serien", [m["title"] for m in inv["movies"]])
+        self.assertIn("S", [s["title"] for s in inv["series"]])
+
+    def test_nichts_gefunden(self):
+        self.put("Musik/Filmmusik/a.mkv")
+        inv = self.inv()
+        self.assertEqual((inv["roots"], inv["movies"], inv["series"]), ([], [], []))
+
+    def test_ini_parser(self):
+        txt = "__version__ = 19\n[misc]\napi_key = GEHEIM\nadmin_dir = \"/config/admin2\"\n[servers]\n[[x]]\nadmin_dir = falsch\n"
+        self.assertEqual(a.sab_admin_dir(txt), "/config/admin2")
+        self.assertEqual(a.sab_admin_dir("[servers]\nadmin_dir = x\n"), "")
+        self.assertEqual(a.sab_admin_dir(""), "")
+
+    def _today(self):
+        return a.Today(a.Store(":memory:"), files_root=self.root, docker_dir=os.path.join(self.d, "dk"))
+
+    def test_sab_admin_dir_absolut_relativ(self):
+        sab = os.path.join(self.root, "appdata", "sabnzbd")
+        write(f"{sab}/admin/history1.db", "alt")                                    # alter Standard-Ordner
+        write(f"{sab}/sabnzbd.ini", "[misc]\napi_key = GEHEIM\nadmin_dir = /config/verlauf\n")
+        write(f"{sab}/verlauf/history1.db", "neu")
+        self.assertEqual(self._today().sab_db(), f"{sab}/verlauf/history1.db")
+        write(f"{sab}/sabnzbd.ini", "[misc]\nadmin_dir = sub/admin\n")
+        write(f"{sab}/sub/admin/history1.db", "x")
+        self.assertEqual(self._today().sab_db(), f"{sab}/sub/admin/history1.db")
+        # binhex: INI in Unterordner config/, Container-Pfad /config/data/admin → hintere Teile
+        shutil.rmtree(sab)
+        b = os.path.join(self.root, "appdata", "binhex-sabnzbdvpn")
+        write(f"{b}/config/sabnzbd.ini", "[misc]\nadmin_dir = /config/data/admin\n")
+        write(f"{b}/config/data/admin/history1.db", "x")
+        self.assertEqual(self._today().sab_db(), f"{b}/config/data/admin/history1.db")
+
+    def test_sab_admin_dir_bleibt_im_sab_ordner(self):
+        sab = os.path.join(self.root, "appdata", "sabnzbd")
+        write(os.path.join(self.root, "appdata", "anderes", "history1.db"), "fremd")
+        write(f"{sab}/sabnzbd.ini", "[misc]\nadmin_dir = ../anderes\n")
+        t = self._today()
+        self.assertIsNone(t.sab_db())
+        self.assertEqual(t.downloads_state(), "no_history")                        # Grund bleibt
+        os.symlink(os.path.join(self.root, "appdata", "anderes"), f"{sab}/link")
+        write(f"{sab}/sabnzbd.ini", "[misc]\nadmin_dir = link\n")
+        self.assertIsNone(self._today().sab_db())                                   # Symlink hinaus zählt nicht
+        # Review: admin_dir eigener Wert, aber ins Leere → kein Ersatz aus altem admin/, Grund «no_history»
+        write(f"{sab}/sabnzbd.ini", "[misc]\nadmin_dir = /config/nirgends\n")
+        write(f"{sab}/admin/history1.db", "x")
+        t = self._today()
+        self.assertIsNone(t.sab_db())
+        self.assertEqual(t.downloads_state(), "no_history")
+        # Standardwert («admin» bzw. /config/admin) oder leer: übliche Suche wie bisher
+        for v in ("admin", "/config/admin", ""):
+            write(f"{sab}/sabnzbd.ini", f"[misc]\nadmin_dir = {v}\n")
+            self.assertEqual(self._today().sab_db(), f"{sab}/admin/history1.db", v)
+
+    def test_sab_ini_gross_wird_begrenzt(self):
+        sab = os.path.join(self.root, "appdata", "sabnzbd")
+        write(f"{sab}/sabnzbd.ini", "[misc]\n" + "# x\n" * 70000 + "admin_dir = weit\n")   # > 256 KB: Wert dahinter nicht gelesen
+        write(f"{sab}/weit/history1.db", "x")
+        self.assertIsNone(self._today().sab_db())
+
+    def test_trash_download_ordner_kein_bestand(self):
+        """Review 1.20.12 (Wächter): Download-Ordner auf Ebene 3 sind kein Bestand, nur data/media/*."""
+        self.put("data/media/movies/Film A (2010)/Film A (2010).mkv")
+        self.put("data/media/tv/Serie B (2020)/Season 1/Serie B - S01E01.mkv")
+        self.put("data/torrents/movies/Film.A.2010.1080p/Film.A.2010.1080p.mkv")
+        self.put("data/usenet/tv/Serie.B.S01E01.1080p/Serie.B.S01E01.1080p.mkv")
+        self.put("Downloads/complete/movies/Film.A.2010/a.mkv")
+        inv = self.inv()
+        self.assertEqual([r["path"] for r in inv["roots"]], ["data/media/movies", "data/media/tv"])
+        self.assertEqual([m["title"] for m in inv["movies"]], ["Film A"])
+        self.assertEqual([x["title"] for x in inv["series"]], ["Serie B"])
+
+    def test_ebene_3_nur_unter_media_oder_ohne_flachen_treffer(self):
+        self.put("Filme/A (2000)/a.mkv")
+        self.put("x/y/Movies/B (2001)/b.mkv")                    # Ebene 3, Eltern nicht «media», Filme schon auf Ebene 1
+        self.put("x/y/Serien/C (2002)/c - S01E01.mkv")            # Ebene 3, aber keine Serien auf Ebene 1–2: zählt
+        self.assertEqual([r["path"] for r in self.inv()["roots"]], ["Filme", "x/y/Serien"])
+
+    def test_gross_klein_nicht_doppelt(self):
+        self.put("Filme/A (2000)/a.mkv")
+        self.put("filme/B (2001)/b.mkv")
+        inv = self.inv()
+        self.assertEqual([r["path"] for r in inv["roots"]], ["Filme", "filme"])
+        self.assertEqual(sorted(m["folder"] for m in inv["movies"]), ["Filme/A (2000)", "filme/B (2001)"])
+
+    def test_sab_verlauf_pfad_mit_sonderzeichen(self):
+        sab = os.path.join(self.root, "appdata", "sabnzbd ?#%41")
+        os.makedirs(f"{sab}/admin")
+        db = a.sqlite3.connect(f"{sab}/admin/history1.db")
+        db.execute("CREATE TABLE history (completed INTEGER, name TEXT, category TEXT, status TEXT, bytes INTEGER, fail_message TEXT)")
+        db.execute("INSERT INTO history VALUES (?, 'Test.Datei', 'tv', 'Completed', 1000, '')", (int(time.time()),))
+        db.commit()
+        db.close()
+        t = self._today()
+        self.assertEqual(t.sab_db(), f"{sab}/admin/history1.db")
+        self.assertEqual([x["title"] for x in t.downloads(0)], ["Heruntergeladen: Test.Datei"])

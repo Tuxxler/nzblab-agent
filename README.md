@@ -375,6 +375,12 @@ and otherwise answers immediately with `building: true`, an empty list and the s
 
 - Movie folders are called `Filme`, `Movies` or `Film`, series folders `Serien`, `Series`, `TV` or `Shows` (level 1 or 2, e.g. `Media/Filme`).
   Videos: `mkv mp4 avi m4v ts iso`.
+- From 1.20.12: names ignore case, spaces, hyphens and underscores (`TV Shows`, `tv-shows`, `TVShows`), plus `Movies 4K`,
+  `4K Movies`, `Spielfilme`, `Kids Movies`, `Anime` (series), `Anime Movies` (movies); up to level 3 (TRaSH: `data/media/movies`).
+  A folder inside one already found is not counted twice (`TV/Shows`). `Docs` deliberately not (movies and series mixed). Download folders (`torrents`, `usenet`, `downloads`, `complete` …) never count; level 3 only under `media`/`medien` or if there is no folder of that kind on level 1–2.
+  **Own folders:** `MEDIA_MOVIE_DIRS` or `MEDIA_SERIES_DIRS` (comma-separated, relative to the index root, e.g. `data/media/movies`);
+  set = only these folders for that kind. The response lists in `roots` (`path`, `kind` `movie|series`, `auto`; for own folders
+  also `exists`) where it looked – empty = no movie/series folders found.
 - Each subfolder is a movie or a series. Title, year and IMDb ID come from the folder name, e.g. `Babylon 5 (1994) [imdbid-tt0105946]`.
 - Episodes from the file name: `S01E02`, `s1e2`, `S01E01E02`, `1x02`. `S01E001` (three or more digits) counts as a continuous
   number as with One Piece: gaps are then computed over the whole number sequence (`S01E492`, `S01E780-S01E782`). Season 0 (specials) without gaps.
@@ -446,7 +452,7 @@ Features and fixes by agent version.
 - **`/api/history`:** raw values up to 48 hours, up to 8 days averages per 10 minutes (same fields, `bucket_s: 600`), above that hourly values.
 - **Home-network search:** all real network interfaces (also `enp…`, `eno…`, `ovs_eth0`), but only private networks (10.x, 172.16–31.x, 192.168.x).
 - **Disks:** ZFS volumes (`zd0` …) are not listed as disks; "disk spun up" only for rotating, built-in disks (also Synology `sata1` …); `rotational_speed` is passed on as `null` when the disk does not report it.
-- **Disk prices:** disks under 1 TB are searched as `500GB`; adding a watched series only fetches the new series; SABnzbd history is also found under `apps/` (TrueNAS) and `docker/` (Synology).
+- **Disk prices:** disks under 1 TB are searched as `500GB`; adding a watched series only fetches the new series; SABnzbd history is also found under `apps/` (TrueNAS) and `docker/` (Synology); from 1.20.12 also in a custom admin folder (`admin_dir` in `sabnzbd.ini`, e.g. `/config/admin` → `<SAB folder>/admin`; only inside the SAB folder, the INI is read for nothing else).
 - **File index:** a run that found (almost) no files keeps the old index. **Cache shares** are measured in the background (the request returns the last state and `measuring`).
 - **NAS name** instead of the container ID, if `/etc/hostname` is mounted read-only to `/host/etc/hostname`.
 - **NAS time zone** for log times, if `/etc/localtime` is mounted read-only to `/host/etc/localtime` (correct times in the logs, no `TZ` needed).

@@ -383,6 +383,12 @@ und antwortet sonst sofort mit `building: true`, leerer Liste und dem Stand des 
 
 - Film-Ordner heissen `Filme`, `Movies` oder `Film`, Serien-Ordner `Serien`, `Series`, `TV` oder `Shows` (Ebene 1 oder 2, z. B. `Media/Filme`).
   Videos: `mkv mp4 avi m4v ts iso`.
+- Ab 1.20.12: Namen ohne Gross/Klein, Leer-, Binde- und Unterstriche egal (`TV Shows`, `tv-shows`, `TVShows`), dazu `Movies 4K`,
+  `4K Filme`, `Spielfilme`, `Kinderfilme`, `Anime` (Serien), `Anime Movies` (Filme); bis Ebene 3 (TRaSH: `data/media/movies`).
+  Ein Ordner in einem schon erkannten zählt nicht doppelt (`TV/Shows`). `Dokus` bewusst nicht (Filme und Serien gemischt). Download-Ordner (`torrents`, `usenet`, `downloads`, `complete` …) zählen nie; Ebene 3 nur unter `media`/`medien` oder wenn es auf Ebene 1–2 keinen Ordner der Art gibt.
+  **Eigene Ordner:** `MEDIA_MOVIE_DIRS` bzw. `MEDIA_SERIES_DIRS` (Komma, relativ zur Index-Wurzel, z. B. `data/media/movies`);
+  gesetzt = für diese Art nur diese Ordner. Die Antwort nennt in `roots` (`path`, `kind` `movie|series`, `auto`; bei eigenen
+  zusätzlich `exists`), wo gesucht wurde – leer = keine Film-/Serienordner gefunden.
 - Jeder Unterordner ist ein Film bzw. eine Serie. Titel, Jahr und IMDb-ID aus dem Ordnernamen, z. B. `Babylon 5 (1994) [imdbid-tt0105946]`.
 - Folgen aus dem Dateinamen: `S01E02`, `s1e2`, `S01E01E02`, `1x02`. `S01E001` (drei und mehr Stellen) gilt als durchlaufende
   Nummer wie bei One Piece: Lücken dann über die ganze Nummernfolge (`S01E492`, `S01E780-S01E782`). Staffel 0 (Specials) ohne Lücken.
@@ -456,7 +462,7 @@ Funktionen und Korrekturen nach Agent-Version.
 - **`/api/history`:** Rohwerte bis 48 Stunden, bis 8 Tage Mittelwerte je 10 Minuten (gleiche Felder, `bucket_s: 600`), darüber Stundenwerte.
 - **Heimnetz-Suche:** alle echten Netzwerkschnittstellen (auch `enp…`, `eno…`, `ovs_eth0`), aber nur private Netze (10.x, 172.16–31.x, 192.168.x).
 - **Platten:** ZFS-Volumes (`zd0` …) erscheinen nicht als Platten; «Platte angelaufen» nur für drehende, fest eingebaute Platten (auch Synology `sata1` …); `rotational_speed` wird als `null` weitergegeben, wenn die Platte nichts meldet.
-- **Plattenpreise:** Platten unter 1 TB werden als `500GB` gesucht; eine neu beobachtete Serie holt nur die neue Serie; der SABnzbd-Verlauf wird auch unter `apps/` (TrueNAS) und `docker/` (Synology) gefunden.
+- **Plattenpreise:** Platten unter 1 TB werden als `500GB` gesucht; eine neu beobachtete Serie holt nur die neue Serie; der SABnzbd-Verlauf wird auch unter `apps/` (TrueNAS) und `docker/` (Synology) gefunden; ab 1.20.12 auch in einem eigenen Admin-Ordner (`admin_dir` in `sabnzbd.ini`, z. B. `/config/admin` → `<SAB-Ordner>/admin`; nur innerhalb des SAB-Ordners, die INI wird nur dafür gelesen).
 - **Datei-Index:** Ein Lauf, der (fast) keine Dateien fand, behält den alten Index. **Cache-Freigaben** werden im Hintergrund gemessen (die Anfrage liefert den letzten Stand und `measuring`).
 - **NAS-Name** statt Container-Kennung, wenn `/etc/hostname` nur lesend nach `/host/etc/hostname` eingebunden ist.
 - **Zeitzone des NAS** für Logzeiten, wenn `/etc/localtime` nur lesend nach `/host/etc/localtime` eingebunden ist (richtige Uhrzeit in den Logs, ohne `TZ`).
