@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.10"
+VERSION = "1.20.11"
 
 
 def env_num(name, default, kind=int):
@@ -70,13 +70,67 @@ HEAT_MINUTES = env_num("HEAT_ALERT_MINUTES", 5, int)
 NTFY_URL = os.environ.get("NTFY_URL", "").strip()          # z. B. https://ntfy.sh/mein-geheimes-thema
 IDLE_MIN = env_num("DISK_IDLE_MINUTES", 30, int)  # so lange ohne Zugriff gilt eine Platte als ruhend
 # Datei-Index: Freigaben des NAS (Vorlage: /mnt/user nur lesen nach /host/mnt/user), ohne Systemordner
-FILES_ROOT = os.environ.get("FILES_ROOT", "/host/mnt/user")
+FILES_ROOT_ENV = os.environ.get("FILES_ROOT", "").strip()   # ausdrücklich gesetzt? Dann nie selbst umlenken (siehe unten)
+FILES_ROOT = FILES_ROOT_ENV or "/host/mnt/user"
 FILES_EXCLUDE = {x.strip() for x in os.environ.get("FILES_EXCLUDE", "appdata,system,domains,isos").split(",") if x.strip()}
 
 
 def top_excluded(name, exclude):
-    """Freigabe ganz oben auslassen? Genaue Namen oder Muster mit * (Synology: «@*» für @appstore, @docker …)."""
-    return name in exclude or any(("*" in x or "?" in x) and fnmatch.fnmatchcase(name, x) for x in exclude)
+    """Freigabe ganz oben auslassen? Genaue Namen oder Muster mit * (Synology: «@*» für @appstore, @docker …).
+    Ab 1.20.11 ohne Gross/Klein: «Appdata» oder «AppData» fällt wie «appdata» heraus (Freigaben, die Nutzer selbst anlegen)."""
+    n = name.lower()
+    return any(n == x.lower() or (("*" in x or "?" in x) and fnmatch.fnmatchcase(n, x.lower())) for x in exclude)
+
+
+def own_mounts(mountinfo="/proc/self/mountinfo"):
+    """Einhängepunkte des Containers selbst: [{mount, root, dev, fstype, source}] (leer, wenn nicht lesbar). Nur lesen."""
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    def unesc(s):   # wie _unescape_mount (steht weiter unten, hier schon beim Laden des Moduls gebraucht)
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+    out = []
+    for ln in lines:
+        left, sep, right = ln.partition(" - ")
+        a, b = left.split(), right.split()
+        if not sep or len(a) < 5 or not b:
+            continue
+        out.append({"mount": unesc(a[4]), "root": unesc(a[3]), "dev": a[2], "fstype": b[0],
+                    "source": unesc(b[1]) if len(b) > 1 else ""})
+    return out
+
+
+def shfs_root(mountinfo="/proc/self/mountinfo", host_mountinfo=None):
+    """1.20.11 (Tester): Unraid /mnt/user an einem anderen Ort eingebunden (z. B. /mnt/user → /data statt /host/mnt/user)?
+    Sucht Einhängepunkte mit Dateisystem «fuse.shfs» und Wurzel «/» (ganz /mnt/user, nicht nur eine einzelne Freigabe wie
+    /mnt/user/Filme → /movies). Auch /mnt/user0 ist fuse.shfs (ohne Cache): Darum mit der Einhängeliste des Hosts die
+    Gerätenummer von /mnt/user vergleichen und nur diesen nehmen. Ohne Host-Liste nur, wenn es genau einen Kandidaten gibt. «» = keiner."""
+    hits = [m for m in own_mounts(mountinfo)
+            if m["fstype"] == "fuse.shfs" and m["root"] == "/" and m["mount"] != "/" and os.path.isdir(m["mount"])]
+    if host_mountinfo is None:
+        host_mountinfo = f"{HOST_PROC}/1/mountinfo" if HOST_PROC != "/proc" else ""
+    devs = {m["dev"] for m in own_mounts(host_mountinfo) if m["mount"] == "/mnt/user"} if host_mountinfo else set()
+    if devs:
+        hits = [m for m in hits if m["dev"] in devs]
+    elif len(hits) != 1:
+        return ""
+    return min((m["mount"] for m in hits), key=lambda x: (len(x), x)) if hits else ""
+
+
+def files_root_fallback(env_value, default, mountinfo="/proc/self/mountinfo", host_mountinfo=None):
+    """(Wurzel, Log-Zeile oder «»): Nur ohne ausdrückliches FILES_ROOT und nur, wenn [default] kein Ordner ist."""
+    if env_value or os.path.isdir(default):
+        return default, ""
+    alt = shfs_root(mountinfo, host_mountinfo)
+    if not alt:
+        return default, ""
+    return alt, (f"Datei-Index: {default} fehlt, nehme {alt} (dort ist /mnt/user eingebunden). "
+                 f"/ File index: {default} missing, using {alt} (/mnt/user is mounted there).")
+
+
+FILES_ROOT, FILES_ROOT_NOTE = files_root_fallback(FILES_ROOT_ENV, FILES_ROOT)
 
 
 # In jeder Ebene auslassen: Vorschaubilder und Papierkörbe von Synology (unter Unraid gibt es sie nicht)
@@ -85,6 +139,7 @@ SMALL_RUNS_ACCEPT = 3        # ab 1.20.3: so viele gleichartig kleine Index-Läu
 # Was liegt auf dem Cache, pro Freigabe (ab 1.8.1): Pool nur lesend eingebunden (Vorlage: /mnt/cache → /host/mnt/cache).
 # Mehrere Pools mit Komma, z. B. «/host/mnt/cache,/host/mnt/cache2».
 CACHE_ROOTS = [x.strip() for x in os.environ.get("CACHE_ROOTS", "/host/mnt/cache").split(",") if x.strip()]
+CACHE_ROOTS_FROM_ENV = "CACHE_ROOTS" in os.environ
 
 
 def share_dir(path):
@@ -143,19 +198,112 @@ def share_pool_missing(path):
     return res
 
 
+POOL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# Ordner direkt unter /mnt/, die keine Pools sind (Unraid: Freigaben, Array-Platten, Unassigned Devices, Rootshare)
+NOT_POOLS = {"user", "user0", "disks", "remotes", "addons", "rootshare"}
+
+
+def host_pools(mounts=None):
+    """1.20.11: Namen der Pools des Hosts (Einhängepunkte direkt unter /mnt/, ohne user, user0, disk1…, disks, remotes, addons,
+    rootshare), sortiert. None = Einhängeliste des Hosts nicht lesbar (nur die eigene des Containers): dann nichts behaupten.
+    Nur Namen aus [A-Za-z0-9._-], damit die App sie gefahrlos anzeigen kann."""
+    mounts, own = mounts if mounts is not None else host_mounts()
+    if own:
+        return None
+    out = set()
+    for m in mounts:
+        parts = m.get("mount", "").split("/")
+        if len(parts) != 3 or parts[1] != "mnt":
+            continue
+        n = parts[2]
+        if n in NOT_POOLS or n.startswith(".") or re.fullmatch(r"disk\d+", n) or not POOL_NAME_RE.fullmatch(n):
+            continue
+        out.add(n)
+    return sorted(out)
+
+
+def cache_roots(mountinfo="/proc/self/mountinfo"):
+    """1.20.11 (Review App 2.120.2): eine Anleitung für alle Pools («/mnt/<Pool> → /host/mnt/<Pool>, nur lesen»). Ohne gesetztes
+    CACHE_ROOTS zählt darum jeder so eingebundene Pool auch für die Mover-Aufteilung: /host/mnt/cache plus jeder weitere Einhängepunkt
+    /host/mnt/<Pool> (nie user, user0, diskN, disks, remotes, addons, rootshare). Mit CACHE_ROOTS gilt nur, was dort steht."""
+    if CACHE_ROOTS_FROM_ENV:
+        return list(CACHE_ROOTS)
+    out = list(CACHE_ROOTS)
+    for m in own_mounts(mountinfo):
+        parts = m["mount"].split("/")
+        if len(parts) != 4 or parts[1] != "host" or parts[2] != "mnt":
+            continue
+        n = parts[3]
+        if n in NOT_POOLS or n == "cache" or n.startswith(".") or re.fullmatch(r"disk\d+", n) or not POOL_NAME_RE.fullmatch(n):
+            continue
+        if m["mount"] not in out:
+            out.append(m["mount"])
+    return out
+
+
+def cache_root_not_mounted(root, mountinfo="/proc/self/mountinfo", mounts=None):
+    """1.20.11 (Tester): Ist der Cache-Ordner [root] leer, weil gar kein Pool dahinter steckt? Regel (die robusteste, die nur lesend geht):
+    - Ein Ordner mit Inhalt ist nie «nicht eingebunden» (es liegt ja etwas darauf).
+    - Leer und kein eigener Einhängepunkt im Container (/proc/self/mountinfo) → nicht eingebunden (nur ein Ordner im Image).
+    - Leer und eingebunden: Docker legt bei falschem Pool-Namen (/mnt/cache, der Pool heisst aber nvme) auf dem Host einen leeren
+      Ordner an und bindet ihn ein; der Einhängepunkt allein beweist also nichts. Darum die Gerätenummer (maj:min) des Binds mit der
+      Einhängeliste des Hosts vergleichen: Gehört sie zu keinem Einhängepunkt unter /mnt/ (Pool, Platte, Unassigned Device), liegt
+      der Ordner auf dem Wurzel-Dateisystem des Hosts (Unraid: im RAM) → nicht eingebunden. Der Pfad (Feld «root») taugt dafür nicht:
+      bei einem Bind ganzer Pools steht dort «/», bei Unterordnern ein Pfad innerhalb des Pools, nie der Host-Pfad.
+    - Fehlt die Einhängeliste des Hosts oder ihre Gerätenummern: im Zweifel False (Verhalten wie bisher: «nichts auf dem Cache»)."""
+    try:
+        with os.scandir(root) as it:
+            if next(it, None) is not None:
+                return False
+    except OSError:
+        return False
+    real = os.path.realpath(root)
+    own = own_mounts(mountinfo)
+    if not own:
+        return False
+    hit = [m for m in own if m["mount"] == real]
+    if not hit:
+        return True
+    dev = hit[-1]["dev"]                  # bei gleichem Punkt gilt der spätere (überdeckt den früheren)
+    hm, own_list = mounts if mounts is not None else host_mounts()
+    if own_list or not any(m.get("dev") for m in hm):
+        return False
+    return not any(m.get("dev") == dev and m.get("mount", "").startswith("/mnt/") for m in hm)
+
+
 class CacheShares:
     """Grösse jeder Freigabe auf den Cache-Pools (Ordner der obersten Ebene = Freigabe). Für die Mover-Kachel der App:
     «wartet auf den Mover» und «bleibt auf dem Cache» pro Freigabe. Nur lesen; Ergebnis 5 Minuten zwischengespeichert,
     höchstens 90 Sekunden Rechenzeit (bei sehr vielen Dateien gilt der Teilstand mit «partial»)."""
 
-    def __init__(self, roots=None, ttl=300, budget=90):
-        self.roots, self.ttl, self.budget = roots if roots is not None else CACHE_ROOTS, ttl, budget
+    def __init__(self, roots=None, ttl=300, budget=90, pool_check=True):
+        self._roots, self.ttl, self.budget = roots, ttl, budget
+        self.pool_check = pool_check   # 1.20.11: aus für AppdataSizes (misst nur einen Ordner, keine Pool-Prüfung)
         self.lock = threading.Lock()
         self.cached = None
         self.cached_m = 0.0
 
+    @property
+    def roots(self):
+        """Feste Wurzeln (Tests, AppdataSizes) oder ab 1.20.11 [cache_roots] (CACHE_ROOTS plus eingebundene Pools)."""
+        return self._roots if self._roots is not None else cache_roots()
+
     def available(self):
-        return [r for r in self.roots if os.path.isdir(r)]
+        return [r for r in self.roots if os.path.isdir(r) and not (self.pool_check and cache_root_not_mounted(r))]
+
+    def _extra(self, res):
+        """1.20.11: «not_mounted» = Cache-Ordner, hinter denen kein Pool steckt (siehe cache_root_not_mounted); «state» =
+        «not_mounted», wenn deshalb kein Ordner bleibt; «host_pools» = echte Pool-Namen des Hosts (nur mit lesbarer Einhängeliste)."""
+        if not self.pool_check:
+            return res
+        nm = [r for r in self.roots if os.path.isdir(r) and cache_root_not_mounted(r)]
+        res["not_mounted"] = nm
+        if nm and not res["roots"]:
+            res["state"] = "not_mounted"
+        pools = host_pools() if self.roots else None     # nur mit gesetzten CACHE_ROOTS (sonst fragt niemand nach dem Pool)
+        if pools is not None:
+            res["host_pools"] = pools
+        return res
 
     def compute(self):
         roots = self.available()
@@ -192,8 +340,8 @@ class CacheShares:
                 acc["files"] += files
                 if pool not in acc["pools"]:
                     acc["pools"].append(pool)
-        return {"available": bool(roots), "roots": roots, "partial": partial, "at": int(time.time()),
-                "shares": sorted(out.values(), key=lambda x: -x["bytes"])}
+        return self._extra({"available": bool(roots), "roots": roots, "partial": partial, "at": int(time.time()),
+                            "shares": sorted(out.values(), key=lambda x: -x["bytes"])})
 
     def get(self):
         with self.lock:
@@ -219,7 +367,7 @@ class CacheShares:
                 res = dict(self.cached)
             else:
                 roots = self.available()
-                res = {"available": bool(roots), "roots": roots, "partial": False, "at": 0, "shares": []}
+                res = self._extra({"available": bool(roots), "roots": roots, "partial": False, "at": 0, "shares": []})
             res["measuring"] = bool(getattr(self, "thread", None) and self.thread.is_alive())
             return res
 
@@ -241,15 +389,21 @@ class AppdataSizes:
     def __init__(self, root=None, ttl=6 * 3600, budget=300):
         # 1.20.9: ohne festen root wird appdata bei jeder Abfrage neu aufgelöst (exklusive Freigabe, share_dir)
         self.fixed_root = root
-        self.root = root if root is not None else share_dir(os.path.join(FILES_ROOT, "appdata"))
+        self.root = root if root is not None else self._auto_root()
         self.ttl, self.budget = ttl, budget
         self.lock = threading.Lock()
         self.result = None
         self.result_m = 0.0
         self.thread = None
 
+    @staticmethod
+    def _auto_root():
+        """1.20.11: Unraid-Standard <FILES_ROOT>/appdata zuerst (auch mit DISCOVER_ROOTS), dann die übrigen Wurzeln aus app_roots()."""
+        main = share_dir(os.path.join(FILES_ROOT, "appdata"))
+        return main if os.path.isdir(main) else app_root()
+
     def measure(self):
-        r = CacheShares(roots=[self.root], ttl=0, budget=self.budget).compute()
+        r = CacheShares(roots=[self.root], ttl=0, budget=self.budget, pool_check=False).compute()
         return {"available": True, "root": self.root, "partial": r["partial"], "at": r["at"],
                 "containers": [{"name": x["name"], "bytes": x["bytes"], "files": x["files"]} for x in r["shares"]]}
 
@@ -265,8 +419,7 @@ class AppdataSizes:
     def get(self, wait=0.0):
         """[wait]: so viele Sekunden auf eine frisch gestartete Messung warten (Tests, kleine Ordner)."""
         if self.fixed_root is None:
-            main = os.path.join(FILES_ROOT, "appdata")
-            root = share_dir(main)
+            root = self._auto_root()
             if root != self.root:
                 # Review 1.20.9: Freigabe umgestellt (exklusiv ↔ normal): alten Messwert eines anderen Ordners nicht weiter liefern
                 with self.lock:
@@ -274,7 +427,8 @@ class AppdataSizes:
                 self.root = root
         if not os.path.isdir(self.root):
             res = {"available": False, "root": self.root, "measuring": False, "at": 0, "containers": []}
-            pool = share_pool_missing(os.path.join(FILES_ROOT, "appdata")) if self.fixed_root is None else ""
+            # appdata-Standard immer prüfen (auch mit DISCOVER_ROOTS, wenn keine davon existiert), apps/docker wie die Dienste-Suche
+            pool = (share_pool_missing(os.path.join(FILES_ROOT, "appdata")) or app_roots_pool_missing([])) if self.fixed_root is None else ""
             if pool:
                 res["pool_missing"] = pool   # exklusive Freigabe: /mnt/<pool> fehlt im Container (App nennt den Pfad)
             return res
@@ -1584,6 +1738,7 @@ class FileIndex:
         self._calc_guard = threading.Lock()
         self._build_guard = threading.Lock()  # ab 1.16.1 (Audit Restteile): nie zwei Index-Läufe gleichzeitig
         self.alias = {}                     # ab 1.20.10: exklusive Freigaben {Name: Ordner auf dem Pool}, je Index-Lauf neu
+        self.pools_missing = None           # ab 1.20.11: von _shares gesetzt; None = noch nie nachgesehen
 
     def available(self):
         return os.path.isdir(self.root)
@@ -1592,7 +1747,8 @@ class FileIndex:
         """1.20.10 (Tester): exklusive Unraid-Freigaben ganz oben (Symlink /mnt/user/<share> → /mnt/<pool>/<share>) als
         {Name: Ordner unter /host/mnt/<pool> oder CACHE_ROOTS}. Nur die oberste Ebene, nur über share_dir (Ziele unter /mnt/,
         realpath unter /host/mnt oder CACHE_ROOTS); tiefer gelegene Symlinks bleiben wie bisher draussen."""
-        out, seen = {}, set()
+        out, seen, missing = {}, set(), {}
+        self.pools_missing = missing        # 1.20.11: {Freigabe: Pool}, exklusive Freigaben, deren Pool im Container fehlt
         try:
             names = sorted(os.listdir(self.root))[:500]
         except OSError:
@@ -1612,6 +1768,9 @@ class FileIndex:
                 continue
             t = share_dir(p)
             if t == p or not os.path.isdir(t):
+                pool = share_pool_missing(p)
+                if pool and POOL_NAME_RE.fullmatch(n):
+                    missing[n] = pool       # nicht mehr still überspringen: die App nennt den fehlenden Pfad /mnt/<pool>
                 continue
             real = os.path.realpath(t)
             if real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep) or real in seen \
@@ -1879,7 +2038,14 @@ class FileIndex:
                 "progress": {"dirs": self.state["dirs"], "files": self.state["files"]},
                 "dirs": int(self.meta("dirs", "0")), "files": int(self.meta("files", "0")),
                 "last": int(self.meta("last", "0")), "duration": int(self.meta("duration", "0")),
-                "every_hours": FILES_EVERY_H, "at_hour": files_at_hour(), "excluded": sorted(self.exclude)}
+                "every_hours": FILES_EVERY_H, "at_hour": files_at_hour(), "excluded": sorted(self.exclude),
+                "pools_missing": dict(self._pools_missing())}
+
+    def _pools_missing(self):
+        """1.20.11: Stand des letzten Index-Laufs; nach einem Neustart ohne Lauf einmal selbst nachsehen (nur die oberste Ebene)."""
+        if self.pools_missing is None and self.available():
+            self._shares()
+        return self.pools_missing or {}
 
     # Ordner, die sich von selbst füllen und gerne vergessen gehen (Name, auf Ebene 1 oder 2 der Freigaben)
     CLEANUP_NAMES = {"downloads", "complete", "completed", "incomplete", "_papierkorb", "papierkorb", ".recycle.bin", "trash", "eingang"}
@@ -2502,7 +2668,7 @@ def token(announce=True):
     if announce:
         line = "=" * 64
         print(f"{line}\nNZBLab-Agent Token: {t}\n"
-              f"In der App eintragen: Einstellungen › Server-Verbindungen › NZBLab-Agent.\n"
+              f"In der App eintragen: Mehr › Meine Dienste › NASlab-Agent › Einrichten.\n"
               f"Steht nur dieses eine Mal im Log; später: {path} (im Container) bzw. appdata/nzblab-agent/token.txt.\n{line}",
               flush=True)
     return t
@@ -4627,6 +4793,7 @@ class Today:
         self.log_dir = log_dir or LOG_DIR
         self.docker_dir = docker_dir or os.environ.get("DOCKER_DIR", "/host/docker/containers")
         self._sab = (0, None, False)
+        self._sab_dir = ""      # 1.20.11: Name des gefundenen SABnzbd-Ordners (nur der Ordnername, nie ein Pfad)
 
     def _sab_bases(self):
         # ab 1.20.2: auch Synology («docker») und TrueNAS («apps»), wie die Dienste-Suche (Discover.roots)
@@ -4641,15 +4808,28 @@ class Today:
             return path
         path = None
         for base in self._sab_bases():
-            for pat in ("*sab*/admin/history1.db", "*sab*/*/admin/history1.db", "*sab*/*/*/admin/history1.db"):
-                hits = glob.glob(f"{base}/{pat}", recursive=False)
-                if hits:
-                    path = hits[0]
+            real_base = os.path.realpath(base)
+            # ohne Gross/Klein («SABnzbd», «Sabnzbd», «sabnzbd»), wie _sab_seen; Symlinks, die aus dem Ordner hinausführen, zählen nie
+            for pat in ("*[sS][aA][bB]*/admin/history1.db", "*[sS][aA][bB]*/*/admin/history1.db", "*[sS][aA][bB]*/*/*/admin/history1.db"):
+                for h in sorted(glob.glob(f"{base}/{pat}", recursive=False)):
+                    if os.path.realpath(h).startswith(real_base + os.sep):
+                        path = h
+                        break
+                if path:
                     break
             if path:
                 break
-        self._sab = (time.time(), path, path is not None or self._sab_seen())
+        self._sab_dir = "" if path else self._sab_folder()
+        self._sab = (time.time(), path, path is not None or bool(self._sab_dir) or self._sab_seen())
         return path
+
+    def _sab_folder(self):
+        """1.20.11: Name des ersten Ordners «*sabnzbd*» (ohne Gross/Klein) in appdata, apps oder docker, sonst «». Nur der Name."""
+        for base in self._sab_bases():
+            hits = sorted(h for h in glob.glob(f"{base}/*[sS][aA][bB][nN][zZ][bB][dD]*") if os.path.isdir(h))
+            if hits:
+                return os.path.basename(hits[0])[:64]
+        return ""
 
     def _sab_seen(self):
         """Ab 1.20.5: Gibt es SABnzbd auf dem NAS überhaupt (Ordner in appdata oder ein Container mit «sabnzbd» im Image oder Namen)?
@@ -4679,6 +4859,9 @@ class Today:
         «unused» = kein SABnzbd gesehen (dann kein Hinweis)."""
         if self.sab_db():
             return True
+        # 1.20.11: Ordner da, aber keine admin/history1.db darin → «no_history» (Name in «source_details»); sonst wie bisher
+        if self._sab_dir:
+            return "no_history"
         return "not_found" if self._sab[2] else "unused"
 
     def docker_state(self):
@@ -4705,6 +4888,19 @@ class Today:
             except OSError:
                 continue
         return "unreadable" if seen else "empty"
+
+    def source_hints(self, states=None):
+        """Ab 1.20.11: genauere Hinweise zusätzlich zu «source_reasons» (die bleiben wie bis 1.20.10, ältere Apps kennen nur deren Werte).
+        «syslog»: «journald» = statt syslog/messages nur /var/log/journal (binäres Journal, liest der Agent nicht; source_reasons sagt
+        dort weiter «no_file»). «unraid»: «empty» = Ordner da, aber weder unread noch archive darin (Hostseite muss /tmp/notifications
+        sein; source_reasons sagt dort weiter true)."""
+        st = states or self.source_states()
+        out = {}
+        if st.get("syslog") == "no_file" and os.path.isdir(os.path.join(self.log_dir, "journal")):
+            out["syslog"] = "journald"
+        if st.get("unraid") is True and not any(os.path.isdir(os.path.join(self.notify_dir, s)) for s in ("unread", "archive")):
+            out["unraid"] = "empty"
+        return out
 
     def syslog_path(self):
         """Systemprotokoll: «syslog» (Unraid, Debian), sonst «messages» (Synology, RHEL & Co.); None = keins."""
@@ -4920,13 +5116,17 @@ class Today:
         return {"hours": hours, "items": items[:300], "sources": self.sources(states),
                 # ab 1.20.5: Grund je Quelle (True oder Text), siehe source_states
                 "source_reasons": states,
+                # ab 1.20.11: Zusatz zum Grund, nur der Ordnername des gefundenen SABnzbd (bei «no_history»), sonst «»
+                "source_details": {"downloads": self._sab_dir if states.get("downloads") == "no_history" else ""},
                 # ab 1.20.9: appdata ist eine exklusive Freigabe, ihr Pool fehlt im Container → Name des Pools, sonst «»
                 "appdata_pool_missing": share_pool_missing(os.path.join(self.root, "appdata")),
                 "summary": {"downloads": counts.get("completed", sum(1 for e in dl if e["level"] == "info")),
                             "failed": failed, "errors": errors, "warnings": warnings,
                             "unread": sum(1 for e in items if e.get("unread")),
                             # ab 1.20.5: Probleme = Fehler + fehlgeschlagene Downloads + Warnungen; Hinweise zählen nicht dazu
-                            "problems": errors + failed + warnings, "notices": grades.count("notice")}}
+                            "problems": errors + failed + warnings, "notices": grades.count("notice")},
+                # ab 1.20.11: genauere Hinweise je Quelle (journald, leere Unraid-Meldungen), siehe source_hints
+                "source_hints": self.source_hints(states)}
 
 
 # ---------------------------------------------------------------- Ab 1.15.0: Neustarts, Plattentemperaturen, Netz, SMART,
@@ -4978,6 +5178,38 @@ KEYS_REQUIRE_TLS = True     # Tests ohne TLS schalten das ab
 HTTP_ON = _env_on("NZBLAB_HTTP", True)     # ab 1.20.0: Klartext-HTTP auf demselben Port (Übergangszeit); 0 = nur HTTPS
 TLS_STATE = {"enabled": False, "fingerprint": "", "source": "", "error": ""}
 DISCOVER_ROOTS = [x.strip() for x in os.environ.get("DISCOVER_ROOTS", "").split(",") if x.strip()]
+
+
+def app_roots():
+    """Gemeinsamer Baustein (ab 1.20.11) für Dienste-Suche und «appdata pro Container»: die appdata-Wurzeln im Container.
+    DISCOVER_ROOTS, sonst <FILES_ROOT>/appdata (Unraid), sonst <FILES_ROOT>/apps (TrueNAS) und <FILES_ROOT>/docker (Synology);
+    exklusive Unraid-Freigaben über share_dir (Ordner auf dem Pool). Nur Ordner, die es gibt."""
+    if DISCOVER_ROOTS:
+        return [r for r in DISCOVER_ROOTS if os.path.isdir(r)]
+    main = share_dir(os.path.join(FILES_ROOT, "appdata"))
+    if os.path.isdir(main):
+        return [main]
+    return [p for p in (share_dir(os.path.join(FILES_ROOT, "apps")), share_dir(os.path.join(FILES_ROOT, "docker"))) if os.path.isdir(p)]
+
+
+def app_root():
+    """Erste appdata-Wurzel aus app_roots(); gibt es keine, <FILES_ROOT>/appdata (über share_dir), wie bis 1.20.10."""
+    return (app_roots() or [share_dir(os.path.join(FILES_ROOT, "appdata"))])[0]
+
+
+def app_roots_pool_missing(roots):
+    """Pool-Name, wenn appdata eine exklusive Freigabe mit fehlendem Pool ist; apps/docker nur, wenn [roots] leer ist (sonst gibt es ja
+    eine Wurzel). Mit DISCOVER_ROOTS nie (feste Pfade, kein Symlink von Unraid). «» = nichts fehlt."""
+    if DISCOVER_ROOTS:
+        return ""
+    pool = share_pool_missing(os.path.join(FILES_ROOT, "appdata"))
+    if pool or roots:
+        return pool
+    for b in ("apps", "docker"):
+        pool = share_pool_missing(os.path.join(FILES_ROOT, b))
+        if pool:
+            return pool
+    return ""
 SAMPLER_STATE = {"last": time.time()}   # letzte fertige Messung (Gesundheitsprüfung: hängt die Messschleife?)
 
 
@@ -5717,7 +5949,7 @@ def scan_backups(explicit=None, auto_roots=None, max_depth=3, budget=2000, deadl
     for root in auto_roots or []:
         for share in sorted(_listdir(root))[:200]:
             p = share_dir(os.path.join(root, share))   # 1.20.10: exklusive Freigabe → Ordner auf dem Pool
-            if os.path.isdir(p) and not share.startswith(".") and not top_excluded(share, FILES_EXCLUDE - {"appdata"}):
+            if os.path.isdir(p) and not share.startswith(".") and not top_excluded(share, {x for x in FILES_EXCLUDE if x.lower() != "appdata"}):
                 visit(p, 0, "auto", True)
     return found
 
@@ -6286,12 +6518,7 @@ class Discover:
     def roots(self):
         if self.explicit is not None:
             return [r for r in self.explicit if os.path.isdir(r)]
-        if DISCOVER_ROOTS:
-            return [r for r in DISCOVER_ROOTS if os.path.isdir(r)]
-        main = share_dir(os.path.join(FILES_ROOT, "appdata"))
-        if os.path.isdir(main):
-            return [main]
-        return [p for p in (share_dir(os.path.join(FILES_ROOT, "apps")), share_dir(os.path.join(FILES_ROOT, "docker"))) if os.path.isdir(p)]
+        return app_roots()
 
     def _walk(self, folder, deadline=None):
         """Breitensuche bis DISCOVER_DEPTH Ebenen: ({dateiname klein: [Pfade, flachste zuerst]}, abgebrochen?, Ordner nicht
@@ -6508,11 +6735,19 @@ class Discover:
             with self._cache_lock:
                 c = self._cache
                 if c and c[0] == cache_key and self.clock() - c[1] < self.cache_s:
-                    return json.loads(json.dumps(c[2]))
+                    return self._pool(json.loads(json.dumps(c[2])), roots)
         res = self._scan(roots, with_keys)
         if not with_keys and self.cache_s > 0:
             with self._cache_lock:
                 self._cache = (cache_key, self.clock(), json.loads(json.dumps(res)))
+        return self._pool(res, roots)
+
+    def _pool(self, res, roots):
+        """1.20.11: appdata (bzw. apps/docker) ist eine exklusive Freigabe, deren Pool im Container fehlt → «pool_missing»: Name des
+        Pools (die App nennt /mnt/<pool> → /host/mnt/<pool>). Sonst fehlt das Feld (ältere Apps lesen es nicht)."""
+        pool = app_roots_pool_missing(roots) if self.explicit is None else ""
+        if pool:
+            res["pool_missing"] = pool
         return res
 
     def _scan(self, roots, with_keys):
@@ -7520,6 +7755,8 @@ def main():
         sys.exit(1)
     startup_keys_window(had_token)         # Schlüssel-Fenster: 30 Minuten ab jetzt (nur solange nie Schlüssel ausgegeben wurden)
     announce_config()                      # laute Warnung mit Lösung, wenn nicht (nach dem Token, damit sie danach im Log steht)
+    if FILES_ROOT_NOTE:
+        print(FILES_ROOT_NOTE, flush=True)  # 1.20.11: /mnt/user an anderem Ort gefunden (einmal beim Start)
     load_container_names()                 # braucht root (config.v2.json ist 600); einmal beim Start reicht
     smart_helper = SmartHelper()
     if SMART_ON and smart_helper.start():  # ab 1.15.0: nur smartctl bleibt root (eigener kleiner Prozess), vor dem Rechte-Abgeben

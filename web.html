@@ -453,7 +453,7 @@ code.fp { white-space: normal; word-break: break-all; user-select: all; display:
   <form class="card login-card" id="loginForm" autocomplete="on" novalidate>
     <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="mk1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffb066"/><stop offset="1" stop-color="#f2602a"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#mk1)"/><path d="M9 23V9h3l8 9V9h3v14h-3l-8-9v9z" fill="#fff"/></svg>
     <h1>NASlab-Agent <small style="font-weight:400;opacity:.7">(früher NZBLab-Agent)</small></h1>
-    <p class="lead">Übersicht deines NAS im Browser. Zum Anzeigen braucht es den Token des Agenten.</p>
+    <p class="lead">Übersicht deines NAS im Browser. Zum Anzeigen braucht es das Token des Agenten.</p>
     <label for="tok">Token</label>
     <div class="field">
       <input id="tok" type="password" autocomplete="current-password" spellcheck="false" placeholder="Token einfügen" aria-describedby="loginErr">
@@ -462,9 +462,9 @@ code.fp { white-space: normal; word-break: break-all; user-select: all; display:
     <div class="msg err" id="loginErr" role="alert" hidden></div>
     <button class="btn primary" id="save" type="submit">Anzeigen</button>
     <div class="howto">
-      <b>Wo finde ich den Token?</b>
+      <b>Wo finde ich das Token?</b>
       <ol>
-        <li>In der App: Einstellungen › Server-Verbindungen › NASlab-Agent</li>
+        <li>In der App: Mehr › Meine Dienste › NASlab-Agent › Einrichten</li>
         <li>Oder im Container «<b style="display:inline;margin:0">NASlab-Agent</b>» (Unraid: Docker › NASlab-Agent › Console) › <code>cat /config/token.txt</code></li>
       </ol>
     </div>
@@ -993,15 +993,20 @@ const isUnraid = () => S.today?.sources?.unraid === true || S.info?.array === tr
 // Hinweise unter der Liste: «fehlt» = Quelle, die du nutzt, aber der Agent nicht sieht; «freiwillig» = optionale Quelle, mit genauem Grund.
 // Nie «nicht verbunden» für Quellen, die du gar nicht nutzt (z. B. Downloads ohne SABnzbd, Unraid-Meldungen auf Synology).
 function sourceHints(T) {
-  const r = T.source_reasons || {}, unraid = isUnraid(), fehlt = [], frei = [];
-  if (r.unraid && r.unraid !== true && S.info?.array === true)
+  const r = T.source_reasons || {}, h = T.source_hints || {}, unraid = isUnraid(), fehlt = [], frei = [];
+  if (h.unraid === "empty")
+    fehlt.push(["Unraid-Meldungen", "Im Ordner /host/notifications liegt weder «unread» noch «archive». Die Hostseite des Pfads muss /tmp/notifications sein."]);
+  else if (r.unraid && r.unraid !== true && S.info?.array === true)
     fehlt.push(["Unraid-Meldungen", "Pfad /tmp/notifications → /host/notifications (nur lesen) ergänzen."]);
   // ab 1.20.9: appdata ist eine exklusive Freigabe (Unraid 6.12+) auf einem Pool, den der Agent nicht sieht
   const pool = T.appdata_pool_missing;
   // Review 1.20.9: unabhängig von «downloads» (ohne lesbares appdata sieht der Agent SABnzbd oft gar nicht → «unused»)
   if (pool)
     fehlt.push(["appdata", `appdata liegt als exklusive Freigabe auf dem Pool «${pool}». Pfad /mnt/${pool} → /host/mnt/${pool} (nur lesen) ergänzen. Erst dann sieht der Agent den Verlauf von SABnzbd und die Daten der Container.`]);
-  else if (r.downloads === "not_found")
+  else if (r.downloads === "no_history") {
+    const dir = String((T.source_details || {}).downloads || "").replace(/[^\w .\-]/g, "");
+    fehlt.push(["Downloads", `SABnzbd-Ordner «${dir}» gefunden, aber darin keine Datei admin/history1.db. Liegt der Verlauf woanders (eigener Pfad in SABnzbd unter Config › Folders)?`]);
+  } else if (r.downloads === "not_found")
     fehlt.push(["Downloads", unraid ? "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Pfad /mnt/user → /host/mnt/user (nur lesen)."
       : "SABnzbd ist da, aber sein Verlauf wurde nicht gefunden. Dafür braucht es den Ordner mit den Container-Daten als /host/mnt/user (nur lesen)."]);
   if (r.docker === "empty")
@@ -1016,9 +1021,11 @@ function sourceHints(T) {
     no_path: unraid ? "Systemprotokoll (freiwillig): «Log excerpts» ist an, aber der Pfad /var/log → /host/log (nur lesen) fehlt."
       : "Systemprotokoll (freiwillig): NZBLAB_LOGS=1 ist gesetzt, aber /var/log als /host/log (nur lesen) fehlt.",
     no_file: "Systemprotokoll (freiwillig): Log-Auszüge sind an, aber in /host/log liegt weder «syslog» noch «messages». Die Hostseite des Pfads muss /var/log sein.",
+    journald: "Systemprotokoll (freiwillig): Dieses NAS schreibt nur ins Journal (journald), nicht in «syslog» oder «messages». Das Journal liest der Agent nicht. Mit rsyslog auf dem NAS entsteht wieder eine Textdatei.",
     unreadable: "Systemprotokoll (freiwillig): Die Datei darf nur root lesen. Entweder PUID=0 setzen oder die Datei für die Gruppe des Agenten lesbar machen. PUID=0 gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur.",
   };
-  if (LOG[r.syslog]) frei.push(LOG[r.syslog]);
+  if (h.syslog === "journald") frei.push(LOG.journald);
+  else if (LOG[r.syslog]) frei.push(LOG[r.syslog]);
   else if (!r.syslog && T.sources && T.sources.syslog === false) frei.push(LOG.off);
   if (r.hostname === "dir") frei.push("Name des NAS: Statt der Datei ist ein leerer Ordner eingebunden. Beim Pfad «Host name file» muss die Hostseite /etc/hostname sein.");
   else if (r.hostname === "missing") frei.push("Name des NAS (freiwillig): Pfad «Host name file» mit Hostseite /etc/hostname (nur lesen) ergänzen, sonst steht hier die Container-Kennung.");
@@ -1322,18 +1329,18 @@ function renderAll() {
 async function loadPrices() {
   if (!PRICES_SHOWN) return;   // 1.20.8: Karte ausgeblendet, nichts abfragen
   try { S.prices = await api("/api/prices"); renderPrices(); }
-  catch (e) { if (e.auth) showLogin("Der Token stimmt nicht mehr."); }
+  catch (e) { if (e.auth) showLogin("Das Token stimmt nicht mehr."); }
 }
 async function loadToday() {
   try { S.today = await api("/api/today?hours=24"); renderToday(); renderSpeed(); renderKpis(); renderPill(); }
-  catch (e) { if (e.auth) showLogin("Der Token stimmt nicht mehr."); }
+  catch (e) { if (e.auth) showLogin("Das Token stimmt nicht mehr."); }
 }
 async function loadHistory() {
   try {
     const h = await api("/api/history?hours=24");
     S.hist = (h.rows || []).filter(r => r && r.t);
     renderKpis(); drawChart();
-  } catch (e) { if (e.auth) showLogin("Der Token stimmt nicht mehr."); }
+  } catch (e) { if (e.auth) showLogin("Das Token stimmt nicht mehr."); }
 }
 async function tick() {
   setStamp("busy");
@@ -1358,7 +1365,7 @@ async function tick() {
     }
     renderAll(); drawChart(); setStamp("run");
   } catch (e) {
-    if (e.auth) return showLogin("Der Token stimmt nicht mehr.");
+    if (e.auth) return showLogin("Das Token stimmt nicht mehr.");
     S.online = false; renderPill(); setStamp("off");
   }
 }
@@ -1399,7 +1406,7 @@ async function start() {
 $("loginForm").addEventListener("submit", e => {
   e.preventDefault();
   token = $("tok").value.trim();
-  if (!token) return showLogin("Bitte den Token einfügen.");
+  if (!token) return showLogin("Bitte das Token einfügen.");
   try { sessionStorage.setItem(KEY, token); } catch (err) {}
   start();
 });
@@ -1411,7 +1418,7 @@ eye();
 $("safe").innerHTML = ic("lock") + "<span>Bleibt nur in diesem Browser-Tab gespeichert, bis du ihn schliesst.</span>";
 /* Ab 1.20.2: Token über unverschlüsseltes http:// geht im Klartext durchs Netz */
 if (location.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
-  $("safe").innerHTML = ic("lock") + `<span><b>Achtung: Diese Verbindung ist nicht verschlüsselt (http).</b> Der Token geht im Klartext durchs Netz. Öffne die Seite besser über https:// (gleicher Port) und vergleiche den Fingerabdruck aus dem Container-Log.</span>`;
+  $("safe").innerHTML = ic("lock") + `<span><b>Achtung: Diese Verbindung ist nicht verschlüsselt (http).</b> Das Token geht im Klartext durchs Netz. Öffne die Seite besser über https:// (gleicher Port) und vergleiche den Fingerabdruck aus dem Container-Log.</span>`;
 }
 /* /config bleibt? (ohne Token, nur ein Wahrheitswert) */
 fetch("/api/ping", { cache: "no-store" }).then(r => r.json()).then(p => { $("cfgWarn").hidden = p.config_persistent !== false; }).catch(() => {});
@@ -1428,12 +1435,12 @@ $("speedBtn").addEventListener("click", async () => {
   const b = $("speedBtn");
   b.disabled = true; b.textContent = "Misst … (ca. 20 s)"; $("speedMsg").textContent = "";
   try { S.sp = await api("/api/speedtest", { method: "POST" }); }
-  catch (e) { if (e.auth) return showLogin("Der Token stimmt nicht mehr."); $("speedMsg").innerHTML = `<span class="err">Messung fehlgeschlagen</span>`; }
+  catch (e) { if (e.auth) return showLogin("Das Token stimmt nicht mehr."); $("speedMsg").innerHTML = `<span class="err">Messung fehlgeschlagen</span>`; }
   b.disabled = false; b.textContent = "Jetzt messen";
   tick(); loadToday();
 });
 
-/* Farbschema: Automatisch → Hell → Dunkel (nur für diesen Tab gemerkt wie der Token; nie localStorage) */
+/* Farbschema: Automatisch → Hell → Dunkel (nur für diesen Tab gemerkt wie das Token; nie localStorage) */
 const THEMES = [["auto", "auto", "Farbschema: automatisch"], ["light", "sun", "Farbschema: hell"], ["dark", "moon", "Farbschema: dunkel"]];
 let theme = "auto";
 try { theme = sessionStorage.getItem(THEME_KEY) || "auto"; } catch (e) {}

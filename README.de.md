@@ -13,7 +13,7 @@
 **Installieren.** Image: `ghcr.io/tuxxler/nzblab-agent:latest` (amd64 und arm64). Image-, Container- und Ordnernamen bleiben `nzblab-agent`.
 - Unraid: Docker › «Template repositories» › `https://github.com/Tuxxler/unraid-templates` › Save, dann Docker › Add Container › Vorlage «NASlab-Agent» (die Vorlage liegt auch in `unraid/nzblab-agent.xml`). Sobald er in Community Apps freigegeben ist, geht es auch über Apps › Suche ‹NASlab-Agent›.
 - TrueNAS SCALE 24.10+: `compose/truenas.yml` (Install via YAML). Der Agent läuft dort; die NASlab-App spricht die TrueNAS-Schnittstelle ab TrueNAS 25.04 an. Synology DSM 7.2+: `compose/synology.yml` (Projekt im Container Manager). Linux oder beliebiger Docker-Host: `compose/linux.yml` oder `docker-compose.yml`, dann `docker compose up -d`.
-- Danach `https://<NAS-IP>:8099` und den Token in der App eintragen (Einstellungen › Server-Verbindungen › NASlab-Agent). Ab 1.20.0 spricht derselbe Port HTTPS (selbst erzeugtes Zertifikat) und in einer Übergangszeit noch Klartext-HTTP; die App (ab 2.77) prüft das Zertifikat selbst mit einem an den Token gebundenen Beweis; den SHA-256-Fingerabdruck im Container-Log kannst du zum Vergleich nehmen.
+- Danach `https://<NAS-IP>:8099` und den Token in der App eintragen (Mehr › Meine Dienste › NASlab-Agent › Einrichten). Ab 1.20.0 spricht derselbe Port HTTPS (selbst erzeugtes Zertifikat) und in einer Übergangszeit noch Klartext-HTTP; die App (ab 2.77) prüft das Zertifikat selbst mit einem an den Token gebundenen Beweis; den SHA-256-Fingerabdruck im Container-Log kannst du zum Vergleich nehmen.
 
 **Sicherheit.**
 - Nur lesen: Alle Host-Pfade sind nur lesend eingebunden; schreibbar ist nur `/config`.
@@ -31,7 +31,7 @@
 
 Jede dieser Stellen sieht die IP-Adresse deines Anschlusses. Die NASlab-App hat eine eigene Adressliste (in der App: Bildschirm «Vertrauen», und die Datenschutzerklärung auf der Website).
 
-**Deinstallieren.** Container stoppen und entfernen (Unraid: Docker › Container › Remove; sonst `docker compose down`). Danach den Ordner `/config` löschen (z. B. `appdata/nzblab-agent`): Er enthält Verlauf, Datei-Index und Token. Sonst ändert der Agent nichts am NAS. In der App die NASlab-Agent-Verbindung unter Einstellungen › Server-Verbindungen entfernen.
+**Deinstallieren.** Container stoppen und entfernen (Unraid: Docker › Container › Remove; sonst `docker compose down`). Danach den Ordner `/config` löschen (z. B. `appdata/nzblab-agent`): Er enthält Verlauf, Datei-Index und Token. Sonst ändert der Agent nichts am NAS. In der App die NASlab-Agent-Verbindung unter Mehr › Meine Dienste › Server-Verbindungen entfernen.
 
 ---
 
@@ -49,7 +49,7 @@ Programme die meiste CPU brauchen. 8 Tage volle Auflösung (alle 30 s), 2 Jahre 
 Fertiges Image: **`ghcr.io/tuxxler/nzblab-agent:latest`** (amd64 und arm64, gebaut von `.github/workflows/agent-image.yml`,
 Grundlage `python:3.12-alpine3.22`, nur Python-Standardbibliothek). Kostenlos, Quellcode öffentlich einsehbar:
 <https://github.com/Tuxxler/nzblab-agent> (Lizenz siehe unten).
-Gleiche Anleitung in der App (Einstellungen › Server-Verbindungen › NASlab-Agent › «Agent installieren») und auf der
+Gleiche Anleitung in der App (Mehr › Meine Dienste › NASlab-Agent › Einrichten) und auf der
 Website <https://tuxxler.github.io/nzblab/agent.html>.
 
 | System | Datei | Kurz |
@@ -66,7 +66,7 @@ Website <https://tuxxler.github.io/nzblab/agent.html>.
 ```
 ================================================================
 NZBLab-Agent Token: …
-In der App eintragen: Einstellungen › Server-Verbindungen › NASlab-Agent.
+In der App eintragen: Mehr › Meine Dienste › NASlab-Agent › Einrichten.
 ================================================================
 ```
 
@@ -114,7 +114,7 @@ standardmässig nur noch Kritisches (siehe Abschnitt 1.18.0, `NZBLAB_NTFY_ALL`).
 ## Linux (Debian, Ubuntu …) (ab 1.14.0)
 
 Für Linux-Server ohne eigene NAS-Schnittstelle (Debian, Ubuntu, Raspberry Pi OS und ähnliche). In der App heisst der
-Server-Typ **«Linux (Beta)»** (Einstellungen › Server-Verbindungen › NAS-Server). Übersicht, Speicher, Temperaturen und
+Server-Typ **«Linux (Beta)»** (Mehr › Meine Dienste › Server-Verbindungen › NAS-Server). Übersicht, Speicher, Temperaturen und
 Meldungen kommen vom Agenten; Docker-Container steuert die App optional über **Portainer** (eigener Dienst in der App,
 Zugriffstoken aus Portainer › Mein Konto › Zugriffstoken). Der Agent selbst bekommt **kein** `docker.sock`.
 
@@ -223,9 +223,9 @@ Bearer-Tokens, Cookie-Zeilen, Schlüssel und Passwörter, lange Zufallsketten). 
 | `GET /api/files/tree?path=` · `GET /api/files/largest?path=&limit=` | Speicher-Analyse (ab 1.7.0) |
 | `GET /api/files/duplicates?min_mb=100&limit=100` | doppelte Dateien (ab 1.8.0), siehe unten |
 | `GET /api/inventory` | Medien-Bestand: Filme, Serien, Lücken, neu seit dem letzten Index (ab 1.8.0) |
-| `GET /api/cache/shares` | Belegung jeder Freigabe auf dem Cache (ab 1.8.1; Pfad `/mnt/cache` → `/host/mnt/cache` nur lesen, mehrere Pools mit `CACHE_ROOTS`) |
-| `GET /api/discover` | ab 1.16.0: gefundene Dienste mit Port, SSL, URL-Basis und API-Key (siehe «Ab 1.16.0»); `DISCOVER_KEYS=0` oder Abfrage `?keys=0` ohne Schlüssel (`apiKey: null`, Codes unverändert; die App zählt so nur), `Cache-Control: no-store`, höchstens 10 Abrufe pro Minute (`429`) |
-| `GET /api/appdata` | Grösse jedes Container-Ordners unter appdata (ab 1.8.2; misst im Hintergrund höchstens alle 6 Std., braucht `/mnt/user` → `/host/mnt/user` nur lesen; ab 1.20.9 auch bei exklusiver Freigabe über `/mnt/<pool>` → `/host/mnt/<pool>`, sonst nennt `pool_missing` den Pool) |
+| `GET /api/cache/shares` | Belegung jeder Freigabe auf dem Cache (ab 1.8.1; Pfad `/mnt/cache` → `/host/mnt/cache` nur lesen, mehrere Pools mit `CACHE_ROOTS`; ab 1.20.11 ohne `CACHE_ROOTS` auch jeder als `/host/mnt/<Pool>` eingebundene Pool; `not_mounted` = leere Cache-Ordner ohne Pool dahinter, `state: "not_mounted"`, wenn keiner bleibt, `host_pools` = echte Pool-Namen des Hosts, nur mit lesbarer Einhängeliste und gesetzten `CACHE_ROOTS`) |
+| `GET /api/discover` | ab 1.16.0: gefundene Dienste mit Port, SSL, URL-Basis und API-Key (siehe «Ab 1.16.0»); `DISCOVER_KEYS=0` oder Abfrage `?keys=0` ohne Schlüssel (`apiKey: null`, Codes unverändert; die App zählt so nur), `Cache-Control: no-store`, höchstens 10 Abrufe pro Minute (`429`); ab 1.20.11 `pool_missing` = Pool, wenn appdata (bzw. apps/docker) eine exklusive Freigabe ist, deren Pool im Container fehlt (sonst fehlt das Feld) |
+| `GET /api/appdata` | Grösse jedes Container-Ordners unter appdata (ab 1.8.2; misst im Hintergrund höchstens alle 6 Std., braucht `/mnt/user` → `/host/mnt/user` nur lesen; ab 1.20.9 auch bei exklusiver Freigabe über `/mnt/<pool>` → `/host/mnt/<pool>`, sonst nennt `pool_missing` den Pool; ab 1.20.11 `<FILES_ROOT>/appdata` zuerst, sonst dieselben Wurzeln wie `/api/discover` (`DISCOVER_ROOTS`, apps, docker), `root` = tatsächlich gemessener Ordner) |
 | `GET /api/wireguard` | WireGuard-Tunnel und Geräte, ohne Schlüssel (ab 1.8.0) |
 | `GET /api/host` | Linux-Server (ab 1.14.0): `hostname`, `os` (aus `/host/os-release`: `name`, `version`, `id`, `pretty`, `available`), `kernel`, `uptime_s`, `boot_time`, `cpu` (`model`, `cores`, `threads`), `load` (1/5/15 Min.), `mem` (Bytes), `net` (Schnittstellen mit MAC, Zustand, Tempo, IPv4) |
 | `GET /api/filesystems` | Linux-Server (ab 1.14.0): `filesystems` (`device`, `mount`, `fstype`, `size`, `used`/`free` nur bei `measured: true`, `label`), `disks` (`dev`, `model`, `size`, `rotational`, `kind`, `temp`), `mounts_from` (`host` oder `container`), `measured` (Namen unter `/host/fs`) |
@@ -266,6 +266,7 @@ python3 test_agent.py        # im Ordner mit nzblab_agent.py (im App-Repo: agent
 Mit dem Pfad `/host/mnt/user` (nur lesen) baut der Agent einmal am Tag nachts (3 Uhr Ortszeit des NAS, `FILES_AT_HOUR`; ab 1.20.6, vorher alle 6 Stunden) einen Index aller Ordner und Dateien der Freigaben
 (ohne `appdata`, `system`, `domains`, `isos`; änderbar mit `FILES_EXCLUDE`, Intervall in Stunden mit `FILES_EVERY_HOURS`, z. B. 168 = einmal pro Woche; unter 24 ohne feste Stunde).
 Die App sucht dann direkt darin. Endpunkte: `GET /api/files/status`, `GET /api/files/search?q=…`, `POST /api/files/refresh`.
+Ab 1.20.11: `FILES_EXCLUDE` ohne Gross/Klein (`AppData`, `System` oder `ISOs` fallen wie `appdata`, `system`, `isos` heraus); `/api/files/status` → `pools_missing` = `{Freigabe: Pool}` für exklusive Freigaben, deren Pool im Container fehlt (leer = `{}`); fehlt `/host/mnt/user` und ist `FILES_ROOT` nicht gesetzt, nimmt der Agent den Ort, an dem `/mnt/user` (fuse.shfs) eingebunden ist (Log-Zeile beim Start).
 
 
 ## Plattenpreise selbst holen (ab 1.10.0)
@@ -429,7 +430,7 @@ Funktionen und Korrekturen nach Agent-Version.
 ### Ab 1.20.5: «Heute» wie in der App, klare Hinweise
 - **Gleiche Zahlen wie die App:** Probleme = Fehler + fehlgeschlagene Downloads + offene Warnungen. «Neues Gerät im Heimnetz» und in Unraid schon gelesene Meldungen sind Hinweise, keine Probleme. `/api/today` → `summary` hat dazu `problems` und `notices`; `warnings` zählt nur noch offene Warnungen.
 - **Browser-Seite:** Die Zahl-Kacheln filtern die Liste (nochmals antippen = Alles), Kacheln mit 0 sind nicht wählbar, unter «Probleme» und «Warnungen» steht, was zählt.
-- **Ehrliche Hinweise:** `/api/today` → `source_reasons` nennt je Quelle `true` oder den Grund: Systemprotokoll `off` / `no_path` / `no_file` / `unreadable` (Datei nur für root lesbar: PUID=0 setzen, das gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur, oder die Datei für die Gruppe des Agenten lesbar machen), Container `no_path` / `empty` (Hostseite falsch) / `unreadable` (braucht PUID=0), Downloads `not_found` (SABnzbd da, Verlauf fehlt) / `unused`, Name des NAS `missing` / `dir` / `invalid`. `sources` bleibt Ja/Nein wie bisher (`docker` ist `false`, wenn der Ordner fehlt oder leer ist; `docker` und `syslog` bleiben bei `unreadable` `true` wie bis 1.20.4, damit ältere Apps keinen Pfad verlangen, der schon da ist). `/api/info` → `hostname_file`.
+- **Ehrliche Hinweise:** `/api/today` → `source_reasons` nennt je Quelle `true` oder den Grund: Unraid-Meldungen `no_path`, Systemprotokoll `off` / `no_path` / `no_file` / `unreadable` (Datei nur für root lesbar: PUID=0 setzen, das gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur, oder die Datei für die Gruppe des Agenten lesbar machen), Container `no_path` / `empty` (Hostseite falsch) / `unreadable` (braucht PUID=0), Downloads `not_found` (SABnzbd da, Verlauf fehlt) / `unused`, Name des NAS `missing` / `dir` / `invalid`. `sources` bleibt Ja/Nein wie bisher (`docker` ist `false`, wenn der Ordner fehlt oder leer ist; `docker` und `syslog` bleiben bei `unreadable` `true` wie bis 1.20.4, damit ältere Apps keinen Pfad verlangen, der schon da ist). `/api/info` → `hostname_file`. Ab 1.20.11 zusätzlich `source_hints` (`source_reasons` bleibt wie bisher): `syslog: "journald"` = statt syslog/messages nur /var/log/journal (liest der Agent nicht; Grund dort weiter `no_file`), `unraid: "empty"` = Ordner da, aber weder `unread` noch `archive` (Hostseite muss /tmp/notifications sein; Grund dort weiter `true`).
 - **Synology und Co.:** «Heute» liest ohne `syslog` die Datei `messages` (auch mit ISO-Zeit), geschwärzt wie bisher.
 
 ### Ab 1.20.4: Härtung

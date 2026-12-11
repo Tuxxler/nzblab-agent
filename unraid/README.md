@@ -12,7 +12,7 @@ Via the template repository:
 
 1. Unraid › **Docker** › scroll down to **Template repositories**, add the line
    `https://github.com/Tuxxler/unraid-templates` › **Save**.
-2. **Add Container** › *Template*: pick **NASlab-Agent**. Check the paths (remove *Cache pool* if you have no pool named `cache`).
+2. **Add Container** › *Template*: pick **NASlab-Agent**. Check the paths. Your pool is not called `cache`? Change both sides of *Cache pool* to your pool (e.g. `/mnt/nvme` → `/host/mnt/nvme`, read-only); this matters when shares such as appdata are “exclusive” to that pool. No pool at all: remove the row.
    Keep *Data (/config)* → `/mnt/user/appdata/nzblab-agent` (read/write): the agent stores its token and history there;
    without it you get a new token after every update.
 3. **Apply.** Open the container **Logs**: the line `NZBLab-Agent Token: …` appears once, plus the certificate fingerprint.

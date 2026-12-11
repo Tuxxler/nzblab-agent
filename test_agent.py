@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.10")
+        self.assertEqual(info["version"], "1.20.11")
         srv.shutdown()
 
 
@@ -5569,10 +5569,13 @@ class Agent1205Test(unittest.TestCase):
                                                                                               "Env": ["API_KEY=geheim"]}}))
         t._sab = (0, None, False)
         self.assertEqual(t.downloads_state(), "not_found")
-        # Ordner in appdata ohne Verlauf → ebenfalls Hinweis
+        # Ordner in appdata ohne Verlauf → neuer Grund «no_history» mit Ordnername (1.20.11)
         t2 = self.today(docker_dir=f"{self.d}/nix")
         os.makedirs(f"{self.d}/s/appdata/SABnzbd")
-        self.assertEqual(t2.downloads_state(), "not_found")
+        self.assertEqual(t2.downloads_state(), "no_history")
+        self.assertEqual(t2.collect(24)["source_details"]["downloads"], "SABnzbd")
+        self.assertEqual(t2.collect(24)["source_reasons"]["downloads"], "no_history")
+        self.assertFalse(t2.sources()["downloads"])
         # Mit Verlauf → an
         os.makedirs(f"{self.d}/s/appdata/sabnzbd/admin")
         db = sqlite3.connect(f"{self.d}/s/appdata/sabnzbd/admin/history1.db")
@@ -5581,6 +5584,23 @@ class Agent1205Test(unittest.TestCase):
         t3 = self.today(docker_dir=f"{self.d}/nix")
         self.assertIs(t3.downloads_state(), True)
         self.assertTrue(t3.sources()["downloads"])
+
+    def test_sab_ordner_mit_grossbuchstaben_wird_gefunden(self):
+        """1.20.11 (Tester): «SABnzbd»/«Sabnzbd» in appdata: der Verlauf wird gefunden (früher nur kleingeschrieben)."""
+        for name in ("SABnzbd", "Sabnzbd", "binhex-SABnzbd"):
+            root = tempfile.mkdtemp()
+            write(f"{root}/appdata/{name}/admin/history1.db", "x")
+            t = a.Today(a.Store(":memory:"), files_root=root, docker_dir=f"{root}/nix")
+            self.assertTrue((t.sab_db() or "").endswith("history1.db"), name)
+            self.assertIs(t.downloads_state(), True, name)
+
+    def test_sab_symlink_aus_dem_ordner_wird_nicht_verfolgt(self):
+        root = tempfile.mkdtemp(); out = tempfile.mkdtemp()
+        write(f"{out}/admin/history1.db", "x")
+        os.makedirs(f"{root}/appdata")
+        os.symlink(out, f"{root}/appdata/SABnzbd")
+        t = a.Today(a.Store(":memory:"), files_root=root, docker_dir=f"{root}/nix")
+        self.assertIsNone(t.sab_db())
 
     def test_audit_docker_unlesbar_bleibt_ja_fuer_alte_apps(self):
         """Audit 1.20.5: Pfad da, aber nur root darf lesen → «sources» bleibt true (ältere Apps sagen sonst fälschlich «Pfad ergänzen»),
@@ -5644,7 +5664,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.10")
+            self.assertEqual(info["version"], "1.20.11")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5660,7 +5680,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.10:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.11:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -5742,6 +5762,24 @@ def calendar_ts(y, mo, d, h, mi, s):
 def _read_text(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+class Agent1211CacheRootsTest(unittest.TestCase):
+    """1.20.11: ohne CACHE_ROOTS zählt jeder als /host/mnt/<Pool> eingebundene Pool für die Mover-Aufteilung mit."""
+    def test_pools_aus_mountinfo(self):
+        d = tempfile.mkdtemp()
+        try:
+            mi = os.path.join(d, "mi")
+            with open(mi, "w") as f:
+                for mp in ("/host/mnt/user", "/host/mnt/nvme", "/host/mnt/disk1", "/host/mnt/remotes", "/host/mnt/.x", "/host/mnt/cache", "/config", "/host/mnt/a/b"):
+                    f.write(f"1 2 0:5{len(mp)} / {mp} rw - ext4 /dev/x rw\n")
+            with patch.object(a, "CACHE_ROOTS_FROM_ENV", False), patch.object(a, "CACHE_ROOTS", ["/host/mnt/cache"]):
+                self.assertEqual(a.cache_roots(mi), ["/host/mnt/cache", "/host/mnt/nvme"])
+            with patch.object(a, "CACHE_ROOTS_FROM_ENV", True), patch.object(a, "CACHE_ROOTS", ["/x"]):
+                self.assertEqual(a.cache_roots(mi), ["/x"])
+            self.assertEqual(a.CacheShares(roots=["/y"]).roots, ["/y"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class Agent1209ExklusivTest(unittest.TestCase):
@@ -5929,6 +5967,201 @@ class Agent1210IndexExklusivTest(unittest.TestCase):
             self.assertEqual(ix.alias, {})
             self.assertEqual(ix.search("urlaub"), [])
             self.assertEqual(ix.search("tenzing")[0]["path"], "Filme/Tenzing.mkv")
+
+
+class Agent1211WurzelnTest(unittest.TestCase):
+    """1.20.11 (Tester): «Wenn Nutzer etwas auf ihre Art einbinden, muss es auch gehen.» Fehlende Pools exklusiver Freigaben werden
+    gemeldet (Datei-Index, Dienste-Suche), leere Cache-Ordner ohne Pool heissen «not_mounted» mit den echten Pool-Namen, appdata
+    pro Container nimmt dieselben Wurzeln wie die Dienste-Suche, FILES_EXCLUDE ohne Gross/Klein, /mnt/user an anderem Ort,
+    journald und leere Unraid-Meldungen."""
+    def setUp(self):
+        a._SHARE_MEMO.clear()
+        self.d = tempfile.mkdtemp()
+        self.user = os.path.join(self.d, "user")
+        os.makedirs(self.user)
+        self.cfg = tempfile.mkdtemp()
+
+    def tearDown(self):
+        a._SHARE_MEMO.clear()
+        shutil.rmtree(self.d, ignore_errors=True)
+        shutil.rmtree(self.cfg, ignore_errors=True)
+
+    def mountinfo(self, lines):
+        p = os.path.join(self.d, "mountinfo")
+        with open(p, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return p
+
+    # 1. Datei-Index meldet fehlende Pools
+    def test_index_meldet_fehlenden_pool(self):
+        os.makedirs(os.path.join(self.user, "Filme"))
+        os.symlink("/mnt/nvme/Fotos", os.path.join(self.user, "Fotos"))        # Pool «nvme» fehlt im Container
+        os.symlink("/mnt/nvme/appdata", os.path.join(self.user, "AppData"))    # ausgeschlossen (ohne Gross/Klein) → nie melden
+        os.symlink("/mnt/user0/Musik", os.path.join(self.user, "Musik"))       # nie user/user0
+        os.symlink("/mnt/nvme/anders", os.path.join(self.user, "Videos"))      # anderer Name → nicht das Unraid-Muster
+        os.symlink("/mnt/nvme/Mein Ordner", os.path.join(self.user, "Mein Ordner"))   # Name ausserhalb [A-Za-z0-9._-]
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]):
+            ix = a.FileIndex(os.path.join(self.cfg, "files.db"), root=self.user, exclude={"appdata"})
+            self.assertEqual(ix.status()["pools_missing"], {"Fotos": "nvme"})   # nach Neustart, noch ohne Index-Lauf
+            ix.build()
+            self.assertEqual(ix.status()["pools_missing"], {"Fotos": "nvme"})
+
+    def test_index_ohne_fehlenden_pool_leer(self):
+        os.makedirs(os.path.join(self.user, "Filme"))
+        ix = a.FileIndex(os.path.join(self.cfg, "files.db"), root=self.user, exclude=set())
+        self.assertEqual(ix.status()["pools_missing"], {})
+
+    # 2. Dienste-Suche nennt den fehlenden Pool
+    def test_dienste_suche_pool_missing(self):
+        os.symlink("/mnt/nvme/appdata", os.path.join(self.user, "appdata"))
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]), patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", []):
+            r = a.Discover(cache_s=60).scan(with_keys=False)
+            self.assertFalse(r["available"])
+            self.assertEqual(r["pool_missing"], "nvme")
+            self.assertEqual(a.Discover(cache_s=60).scan(with_keys=False)["pool_missing"], "nvme")
+            self.assertNotIn("pool_missing", a.Discover(roots=[self.user]).scan())       # feste Wurzeln: nie
+
+    def test_dienste_suche_normal_ohne_feld(self):
+        os.makedirs(os.path.join(self.user, "appdata", "radarr"))
+        with patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", []):
+            r = a.Discover().scan(with_keys=False)
+            self.assertTrue(r["available"])
+            self.assertNotIn("pool_missing", r)
+
+    # 3. Cache-Ordner ohne Pool und echte Pool-Namen
+    def test_cache_regel(self):
+        leer = os.path.join(self.d, "cache")
+        os.makedirs(leer)
+        real = os.path.realpath(leer)
+        host = ([{"mount": "/", "dev": "0:2"}, {"mount": "/mnt/nvme", "dev": "0:50"}, {"mount": "/mnt/user", "dev": "0:60"}], False)
+        ohne = self.mountinfo(["1 0 0:30 / / rw - overlay overlay rw"])
+        mit = self.mountinfo(["1 0 0:30 / / rw - overlay overlay rw", f"2 1 0:2 /mnt/cache {real} ro - rootfs rootfs rw"])
+        self.assertTrue(a.cache_root_not_mounted(leer, ohne, host))           # kein Einhängepunkt: nur ein Ordner im Image
+        self.assertTrue(a.cache_root_not_mounted(leer, mit, host))            # Docker-Ordner auf dem Wurzel-Dateisystem des Hosts
+        pool = self.mountinfo([f"2 1 0:50 / {real} ro - btrfs /dev/nvme0n1p1 rw"])
+        self.assertFalse(a.cache_root_not_mounted(leer, pool, host))          # echter (leerer) Pool: «nichts auf dem Cache»
+        self.assertFalse(a.cache_root_not_mounted(leer, mit, (host[0], True)))   # ohne Host-Liste: im Zweifel wie bisher
+        self.assertFalse(a.cache_root_not_mounted(leer, os.path.join(self.d, "fehlt"), host))   # mountinfo nicht lesbar
+        open(os.path.join(leer, "x"), "w").close()
+        self.assertFalse(a.cache_root_not_mounted(leer, mit, host))           # mit Inhalt nie
+
+    def test_cache_shares_not_mounted_und_host_pools(self):
+        leer = os.path.join(self.d, "cache")
+        os.makedirs(leer)
+        host = ([{"mount": m, "dev": d} for m, d in (("/", "0:2"), ("/mnt/nvme", "0:50"), ("/mnt/user", "0:60"), ("/mnt/user0", "0:61"),
+                 ("/mnt/disk1", "8:1"), ("/mnt/disks", "0:70"), ("/mnt/disks/usb", "8:33"), ("/mnt/fast_pool", "0:51"),
+                 ("/mnt/bös", "0:52"), ("/mnt/rootshare", "0:60"), ("/mnt/.hidden", "0:53"))], False)
+        mi = self.mountinfo([f"2 1 0:2 /mnt/cache {os.path.realpath(leer)} ro - rootfs rootfs rw"])
+        orig = a.own_mounts
+        with patch.object(a, "host_mounts", lambda proc_dir=None: host), \
+                patch.object(a, "own_mounts", lambda mountinfo=None: orig(mi)):
+            r = a.CacheShares(roots=[leer], ttl=0).get_async(wait=5)
+            self.assertFalse(r["available"])
+            self.assertEqual(r["state"], "not_mounted")
+            self.assertEqual(r["not_mounted"], [leer])
+            self.assertEqual(r["host_pools"], ["fast_pool", "nvme"])
+            self.assertNotIn("host_pools", a.CacheShares(roots=[], ttl=0).compute())     # ohne CACHE_ROOTS kein Feld
+        with patch.object(a, "host_mounts", lambda proc_dir=None: ([], True)):
+            r = a.CacheShares(roots=[os.path.join(self.d, "nicht-da")], ttl=0).compute()
+            self.assertNotIn("host_pools", r)
+            self.assertNotIn("state", r)
+            self.assertEqual(r["not_mounted"], [])
+
+    # 4. appdata pro Container mit denselben Wurzeln wie die Dienste-Suche
+    def test_appdata_sizes_nimmt_apps(self):
+        os.makedirs(os.path.join(self.user, "apps", "plex"))
+        with open(os.path.join(self.user, "apps", "plex", "x.db"), "wb") as f:
+            f.write(b"x" * 4000)
+        with patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", []):
+            r = a.AppdataSizes(ttl=3600).get(wait=5)
+            self.assertTrue(r["available"])
+            self.assertEqual(r["root"], os.path.join(self.user, "apps"))
+            self.assertEqual([c["name"] for c in r["containers"]], ["plex"])
+            self.assertEqual(a.Discover().roots(), [os.path.join(self.user, "apps")])
+
+    def test_appdata_sizes_nimmt_discover_roots(self):
+        eigen = os.path.join(self.d, "eigen")
+        os.makedirs(os.path.join(eigen, "sonarr"))
+        with patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", [eigen]):
+            r = a.AppdataSizes(ttl=3600).get(wait=5)
+            self.assertEqual(r["root"], eigen)
+            self.assertEqual([c["name"] for c in r["containers"]], ["sonarr"])
+            # Unraid-Standard appdata geht vor, auch mit DISCOVER_ROOTS
+            os.makedirs(os.path.join(self.user, "appdata", "anderes"))
+            r = a.AppdataSizes(ttl=3600).get(wait=5)
+            self.assertEqual(r["root"], os.path.join(self.user, "appdata"))
+
+    def test_appdata_sizes_pool_missing_mit_discover_roots(self):
+        os.symlink("/mnt/nvme/appdata", os.path.join(self.user, "appdata"))
+        with patch.object(a, "CACHE_ROOTS", ["/nicht/da"]), patch.object(a, "FILES_ROOT", self.user), \
+                patch.object(a, "DISCOVER_ROOTS", [os.path.join(self.d, "gibt-es-nicht")]):
+            r = a.AppdataSizes().get()
+            self.assertFalse(r["available"])
+            self.assertEqual(r["pool_missing"], "nvme")
+
+    # 5. FILES_EXCLUDE ohne Gross/Klein
+    def test_ausschluss_ohne_gross_klein(self):
+        for n in ("appdata", "Appdata", "AppData", "APPDATA"):
+            self.assertTrue(a.top_excluded(n, {"appdata"}), n)
+        self.assertTrue(a.top_excluded("appdata", {"AppData"}))
+        self.assertTrue(a.top_excluded("@AppStore", {"@*"}))
+        self.assertTrue(a.top_excluded("ISOs", {"is*"}))
+        self.assertFalse(a.top_excluded("Filme", {"appdata", "@*"}))
+
+    # 6. FILES_ROOT-Ausweg über fuse.shfs
+    def test_files_root_ausweg(self):
+        data = os.path.join(self.d, "data")
+        os.makedirs(data)
+        mi = self.mountinfo(["1 0 0:30 / / rw - overlay overlay rw",
+                             f"5 1 0:60 /Filme {self.user} ro - fuse.shfs shfs ro",         # nur eine Freigabe: nicht nehmen
+                             f"6 1 0:60 / {data} ro - fuse.shfs shfs ro"])
+        root, note = a.files_root_fallback("", "/nicht/da", mi, "")
+        self.assertEqual(root, data)
+        self.assertIn(data, note)
+        self.assertEqual(a.files_root_fallback("/nicht/da", "/nicht/da", mi, ""), ("/nicht/da", ""))   # ausdrücklich gesetzt
+        self.assertEqual(a.files_root_fallback("", self.user, mi, ""), (self.user, ""))                # Standard da
+        self.assertEqual(a.files_root_fallback("", "/nicht/da", self.mountinfo(["1 0 0:30 / / rw - overlay overlay rw"]), ""),
+                         ("/nicht/da", ""))
+        sp = self.mountinfo([r"6 1 0:60 / " + data.replace("data", "da\\040ta") + " ro - fuse.shfs shfs ro"])
+        os.makedirs(os.path.join(self.d, "da ta"))
+        self.assertEqual(a.shfs_root(sp, ""), os.path.join(self.d, "da ta"))
+
+    def test_files_root_nie_user0(self):
+        # Review 1.20.11: /mnt/user0 ist auch fuse.shfs mit Wurzel «/» → mit Host-Liste nur die Gerätenummer von /mnt/user
+        u, u0 = os.path.join(self.d, "a-user"), os.path.join(self.d, "b")
+        os.makedirs(u)
+        os.makedirs(u0)
+        mi = os.path.join(self.d, "self-mi")
+        with open(mi, "w") as f:
+            f.write(f"5 1 0:61 / {u0} ro - fuse.shfs shfs ro\n6 1 0:60 / {u} ro - fuse.shfs shfs ro\n")
+        host = os.path.join(self.d, "host-mi")
+        with open(host, "w") as f:
+            f.write("20 1 0:60 / /mnt/user rw - fuse.shfs shfs rw\n21 1 0:61 / /mnt/user0 rw - fuse.shfs shfs rw\n")
+        self.assertEqual(a.shfs_root(mi, host), u)                 # obwohl /…/b der kürzere Pfad ist
+        self.assertEqual(a.shfs_root(mi, ""), "")                  # ohne Host-Liste und zwei Kandidaten: nicht raten
+
+    # 7./8. journald und leere Unraid-Meldungen
+    def test_journald_und_leere_meldungen(self):
+        log, notify = os.path.join(self.d, "log"), os.path.join(self.d, "notify")
+        os.makedirs(os.path.join(log, "journal"))
+        os.makedirs(notify)
+        t = a.Today(a.Store(":memory:"), files_root=self.user, notify_dir=notify, log_dir=log, docker_dir=os.path.join(self.d, "dk"))
+        with patch.object(a, "LOGS_ON", True):
+            st = t.source_states()
+            self.assertEqual(st["syslog"], "no_file")                  # source_reasons wie bis 1.20.10 (ältere Apps)
+            self.assertIs(st["unraid"], True)
+            self.assertEqual(t.source_hints(st), {"syslog": "journald", "unraid": "empty"})
+            self.assertEqual(t.collect(24)["source_hints"], {"syslog": "journald", "unraid": "empty"})
+            os.rmdir(os.path.join(log, "journal"))
+            os.makedirs(os.path.join(notify, "archive"))
+            self.assertEqual(t.source_hints(), {})
+            shutil.rmtree(notify)
+            self.assertEqual(t.source_hints(), {})                     # Ordner fehlt: source_reasons sagt schon «no_path»
+
+    def test_backup_suche_ausschluss_ohne_appdata(self):
+        src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
+        self.assertIn('{x for x in FILES_EXCLUDE if x.lower() != "appdata"}', src)
+        self.assertNotIn('FILES_EXCLUDE - {"appdata"}', src)
 
 
 if __name__ == "__main__":
