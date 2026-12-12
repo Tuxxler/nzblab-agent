@@ -433,6 +433,10 @@ license. Full text: [`LICENSE`](LICENSE).
 
 Funktionen und Korrekturen nach Agent-Version.
 
+### Ab 1.20.13: ZFS-Datasets je Freigabe
+- **appdata auf einem ZFS-Dataset:** `/api/appdata`, `/api/discover` und `/api/today` nennen den Pool jetzt auch, wenn `/mnt/user/appdata` im Container fehlt, der Host aber ein eigenes Dataset `/mnt/<pool>/appdata` hat (`pool_missing`). Sonst nennt `appdata_state` den Grund: `missing` (nicht da, meist nur einzelne Freigaben statt ganz `/mnt/user` eingebunden), `not_dir`, `link_outside` (Verweis, der nicht nach `/mnt/<pool>/…` zeigt). `/api/today` hat ebenfalls `appdata_state` (`ok`, wenn gefunden).
+- **Grösse je Dataset:** `/api/files/status` → `dataset_sizes` = belegter Platz jedes ZFS-Datasets `/mnt/<pool>/<freigabe>` (ohne Snapshots und Unter-Datasets), gemessen mit `statvfs` im Hintergrund (höchstens 10 s, die Anfrage wartet nie), nur mit `DATASET_SIZES=1` (Standard aus, die App nutzt es noch nicht) und nur wo der Pool nur lesend nach `/host/mnt/<pool>` eingebunden ist und die Freigabe dort ein eigener Einhängepunkt ist. 5 Minuten gemerkt.
+
 ### Ab 1.20.5: «Heute» wie in der App, klare Hinweise
 - **Gleiche Zahlen wie die App:** Probleme = Fehler + fehlgeschlagene Downloads + offene Warnungen. «Neues Gerät im Heimnetz» und in Unraid schon gelesene Meldungen sind Hinweise, keine Probleme. `/api/today` → `summary` hat dazu `problems` und `notices`; `warnings` zählt nur noch offene Warnungen.
 - **Browser-Seite:** Die Zahl-Kacheln filtern die Liste (nochmals antippen = Alles), Kacheln mit 0 sind nicht wählbar, unter «Probleme» und «Warnungen» steht, was zählt.

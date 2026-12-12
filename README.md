@@ -423,6 +423,10 @@ Full text: [`LICENSE`](LICENSE).
 
 Features and fixes by agent version.
 
+### From 1.20.13: ZFS datasets per share
+- **appdata on a ZFS dataset:** `/api/appdata`, `/api/discover` and `/api/today` now name the pool even when `/mnt/user/appdata` is missing in the container but the host has its own dataset `/mnt/<pool>/appdata` (`pool_missing`). Otherwise `appdata_state` gives the reason: `missing` (not there, usually only single shares mounted instead of all of `/mnt/user`), `not_dir`, `link_outside` (link that does not point to `/mnt/<pool>/…`). `/api/today` also has `appdata_state` (`ok` when found).
+- **Size per dataset:** `/api/files/status` → `dataset_sizes` = used space of each ZFS dataset `/mnt/<pool>/<share>` (without snapshots and child datasets), measured with `statvfs` in the background (at most 10 s, the request never waits), only with `DATASET_SIZES=1` (off by default, the app does not use it yet) and only where the pool is mounted read-only to `/host/mnt/<pool>` and the share is its own mount there. Remembered for 5 minutes.
+
 ### From 1.20.5: 'Today' like in the app, clear hints
 - **Same numbers as the app:** problems = errors + failed downloads + open warnings. "New device in the home network" and Unraid notifications you already read are notices, not problems. `/api/today` → `summary` adds `problems` and `notices`; `warnings` only counts open warnings.
 - **Browser page:** the count tiles filter the list (tap again = all), tiles with 0 cannot be selected, "Problems" and "Warnings" explain what counts.

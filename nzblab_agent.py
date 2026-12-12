@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.12"
+VERSION = "1.20.13"
 
 
 def env_num(name, default, kind=int):
@@ -220,6 +220,117 @@ def host_pools(mounts=None):
             continue
         out.add(n)
     return sorted(out)
+
+
+def _host_share_mounts(mounts=None):
+    """1.20.13: Einhängepunkte /mnt/<Pool>/<Freigabe> des Hosts (Unraid: ein ZFS-Dataset je Freigabe) als {Freigabe: (Pool, fstype)}.
+    Nur Pools (nie user, user0, diskN …), nur sichere Namen. Leer, wenn nur die Einhängeliste des Containers lesbar ist."""
+    mounts, own = mounts if mounts is not None else host_mounts()
+    if own:
+        return {}
+    out = {}
+    for m in mounts:
+        parts = m.get("mount", "").split("/")
+        if len(parts) != 4 or parts[1] != "mnt":
+            continue
+        pool, share = parts[2], parts[3]
+        if pool in NOT_POOLS or pool.startswith(".") or re.fullmatch(r"disk\d+", pool) or not POOL_NAME_RE.fullmatch(pool) \
+                or not POOL_NAME_RE.fullmatch(share) or share.startswith("."):
+            continue
+        out.setdefault(share, (pool, m.get("fstype", "")))
+    return out
+
+
+def share_location(name, root=None, mounts=None):
+    """1.20.13 (Tester, ZFS-Datasets je Freigabe): Wo liegt die Freigabe [name] für den Agenten? Gemeinsamer Baustein für
+    «appdata pro Container», Dienste-Suche und /api/today. Antwort {state, path, pool}:
+    - «ok»: Ordner gefunden (path = Ordner im Container, auch über den Verweis einer exklusiven Freigabe)
+    - «pool_missing»: exklusive Freigabe (Verweis) oder eigenes Dataset /mnt/<pool>/<name> auf dem Host, der Pool fehlt im Container
+    - «link_outside»: Verweis, der nicht nach /mnt/<pool>/… zeigt (der Agent folgt ihm bewusst nicht)
+    - «not_dir»: Eintrag da, aber kein Ordner
+    - «missing»: gar nicht da (meist nur einzelne Freigaben statt ganz /mnt/user eingebunden)
+    Nur lesen; Ergebnis 5 Minuten gemerkt (wie share_dir)."""
+    root = FILES_ROOT if root is None else root
+    path = os.path.join(root, name)
+    key = ("loc", path, mounts is not None)
+    hit = _SHARE_MEMO.get(key)
+    if mounts is None and hit and time.monotonic() - hit[0] < SHARE_MEMO_S:
+        return dict(hit[1])
+    target = share_dir(path)
+    if os.path.isdir(target):
+        res = {"state": "ok", "path": target, "pool": ""}
+    else:
+        pool = share_pool_missing(path)
+        if pool:
+            res = {"state": "pool_missing", "path": "", "pool": pool}
+        elif os.path.islink(path):
+            res = {"state": "link_outside", "path": "", "pool": ""}
+        elif os.path.lexists(path):
+            res = {"state": "not_dir", "path": "", "pool": ""}
+        else:
+            ds = _host_share_mounts(mounts).get(name)
+            res = {"state": "pool_missing", "path": "", "pool": ds[0]} if ds else {"state": "missing", "path": "", "pool": ""}
+    if mounts is None:
+        _SHARE_MEMO[key] = (time.monotonic(), dict(res))
+    return res
+
+
+def dataset_sizes(mounts=None, base="/host/mnt", timeout=2.0, budget=10.0):
+    """1.20.13: belegter Platz je eigenem Dataset /mnt/<Pool>/<Freigabe> (ZFS) per os.statvfs, ohne Dateien zu zählen.
+    Nur, wo der Pool im Container eingebunden ist UND der Freigaben-Ordner dort ein eigener Einhängepunkt ist (sonst gäbe statvfs
+    die Werte des ganzen Pools). Wert = Daten des Datasets ohne Snapshots und Unter-Datasets. {Freigabe: Bytes}; leer = nichts messbar."""
+    out, end = {}, time.monotonic() + budget
+    for share, (pool, fstype) in sorted(_host_share_mounts(mounts).items())[:200]:
+        if fstype != "zfs":
+            continue
+        if time.monotonic() > end:          # Review 2.121.3: Gesamtfrist, Rest beim nächsten Lauf
+            break
+        p = os.path.join(base, pool, share)
+        try:
+            if not os.path.isdir(p) or os.path.islink(p) or not os.path.ismount(p):
+                continue
+        except OSError:
+            continue
+        r = _statvfs(p, timeout)
+        if r and not r.get("timeout") and r.get("used") is not None:
+            out[share] = int(r["used"])
+    return out
+
+
+_DATASET_MEMO = {}
+_DATASET_LOCK = threading.Lock()
+
+
+def dataset_sizes_on():
+    """Review 2.121.3: die App nutzt die Werte noch nicht → aus (Ausschalten statt löschen). An mit DATASET_SIZES=1."""
+    return _env_on("DATASET_SIZES", False)
+
+
+def _dataset_run():
+    try:
+        res = dataset_sizes()
+    except Exception:  # noqa: BLE001
+        res = {}
+    with _DATASET_LOCK:
+        _DATASET_MEMO["v"] = (time.monotonic(), res)
+
+
+def dataset_sizes_cached(wait=0.0):
+    """dataset_sizes im Hintergrund-Faden (Gesamtfrist 10 s), 5 Minuten gemerkt. Die Anfrage wartet nie (ausser [wait] in Tests):
+    sie liefert den letzten Stand, beim ersten Mal {}. Fehler = leer, nie die Antwort verderben."""
+    with _DATASET_LOCK:
+        hit = _DATASET_MEMO.get("v")
+        t = _DATASET_MEMO.get("t")
+        stale = not hit or time.monotonic() - hit[0] >= SHARE_MEMO_S
+        if stale and (t is None or not t.is_alive()):
+            t = threading.Thread(target=_dataset_run, daemon=True, name="datasets")
+            _DATASET_MEMO["t"] = t
+            t.start()
+    if wait and t is not None:
+        t.join(wait)
+    with _DATASET_LOCK:
+        hit = _DATASET_MEMO.get("v")
+    return dict(hit[1]) if hit else {}
 
 
 def cache_roots(mountinfo="/proc/self/mountinfo"):
@@ -431,6 +542,8 @@ class AppdataSizes:
             pool = (share_pool_missing(os.path.join(FILES_ROOT, "appdata")) or app_roots_pool_missing([])) if self.fixed_root is None else ""
             if pool:
                 res["pool_missing"] = pool   # exklusive Freigabe: /mnt/<pool> fehlt im Container (App nennt den Pfad)
+            elif self.fixed_root is None and not DISCOVER_ROOTS:
+                appdata_state_into(res)      # 1.20.13: Grund statt nur «nicht da» (ZFS-Dataset ohne Verweis, fehlender Pfad …)
             return res
         with self.lock:
             stale = self.result is None or time.monotonic() - self.result_m >= self.ttl
@@ -2082,7 +2195,10 @@ class FileIndex:
                 "dirs": int(self.meta("dirs", "0")), "files": int(self.meta("files", "0")),
                 "last": int(self.meta("last", "0")), "duration": int(self.meta("duration", "0")),
                 "every_hours": FILES_EVERY_H, "at_hour": files_at_hour(), "excluded": sorted(self.exclude),
-                "pools_missing": dict(self._pools_missing())}
+                "pools_missing": dict(self._pools_missing()),
+                # ab 1.20.13: belegter Platz je ZFS-Dataset einer Freigabe (nur eingebundene Pools), {Freigabe: Bytes};
+                # nur mit DATASET_SIZES=1 (die App nutzt es noch nicht), sonst fehlt das Feld
+                **({"dataset_sizes": dataset_sizes_cached()} if dataset_sizes_on() else {})}
 
     def _pools_missing(self):
         """1.20.11: Stand des letzten Index-Laufs; nach einem Neustart ohne Lauf einmal selbst nachsehen (nur die oberste Ebene)."""
@@ -5083,6 +5199,13 @@ class Today:
         except OSError:
             return "unreadable"
 
+    def _appdata_loc(self):
+        """1.20.13: wo appdata für den Agenten liegt (share_location, 5 Minuten gemerkt)."""
+        try:
+            return share_location("appdata", self.root)
+        except Exception:  # noqa: BLE001
+            return {"state": "ok", "path": "", "pool": ""}
+
     def source_states(self):
         """Ab 1.20.5: Zustand je Quelle mit Grund (True oder Text). Steht in /api/today unter «source_reasons»; «sources» bleibt
         wie bisher nur Ja/Nein (ältere Apps lesen jeden Schlüssel dort als Ja/Nein)."""
@@ -5274,7 +5397,9 @@ class Today:
                 # ab 1.20.11: Zusatz zum Grund, nur der Ordnername des gefundenen SABnzbd (bei «no_history»), sonst «»
                 "source_details": {"downloads": self._sab_dir if states.get("downloads") == "no_history" else ""},
                 # ab 1.20.9: appdata ist eine exklusive Freigabe, ihr Pool fehlt im Container → Name des Pools, sonst «»
-                "appdata_pool_missing": share_pool_missing(os.path.join(self.root, "appdata")),
+                "appdata_pool_missing": share_pool_missing(os.path.join(self.root, "appdata")) or self._appdata_loc()["pool"],
+                # ab 1.20.13: Zustand von appdata für den Agenten (ok, pool_missing, missing, not_dir, link_outside)
+                "appdata_state": self._appdata_loc()["state"],
                 "summary": {"downloads": counts.get("completed", sum(1 for e in dl if e["level"] == "info")),
                             "failed": failed, "errors": errors, "warnings": warnings,
                             "unread": sum(1 for e in items if e.get("unread")),
@@ -5350,6 +5475,17 @@ def app_roots():
 def app_root():
     """Erste appdata-Wurzel aus app_roots(); gibt es keine, <FILES_ROOT>/appdata (über share_dir), wie bis 1.20.10."""
     return (app_roots() or [share_dir(os.path.join(FILES_ROOT, "appdata"))])[0]
+
+
+def appdata_state_into(res, root=None):
+    """1.20.13: Ergebnis von share_location("appdata") in eine Antwort schreiben: «pool_missing» (Pool-Name) oder
+    «appdata_state» (missing, not_dir, link_outside). Bei «ok» nichts (ältere Apps lesen die Felder nicht)."""
+    loc = share_location("appdata", root)
+    if loc["state"] == "pool_missing" and loc["pool"]:
+        res["pool_missing"] = loc["pool"]
+    elif loc["state"] != "ok":
+        res["appdata_state"] = loc["state"]
+    return res
 
 
 def app_roots_pool_missing(roots):
@@ -6903,6 +7039,8 @@ class Discover:
         pool = app_roots_pool_missing(roots) if self.explicit is None else ""
         if pool:
             res["pool_missing"] = pool
+        elif self.explicit is None and not roots and not DISCOVER_ROOTS:
+            appdata_state_into(res)      # 1.20.13: auch ohne Verweis (ZFS-Dataset) den Pool bzw. den Grund nennen
         return res
 
     def _scan(self, roots, with_keys):

@@ -154,7 +154,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.12")
+        self.assertEqual(info["version"], "1.20.13")
         srv.shutdown()
 
 
@@ -5664,7 +5664,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.12")
+            self.assertEqual(info["version"], "1.20.13")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5680,7 +5680,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.12:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.20.13:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -6162,6 +6162,111 @@ class Agent1211WurzelnTest(unittest.TestCase):
         src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
         self.assertIn('{x for x in FILES_EXCLUDE if x.lower() != "appdata"}', src)
         self.assertNotIn('FILES_EXCLUDE - {"appdata"}', src)
+
+
+class Agent12013ZfsTest(unittest.TestCase):
+    """1.20.13 (Tester 12.12., ZFS-Dataset je Freigabe): share_location sagt, wo appdata liegt bzw. warum nicht; ein Dataset
+    /mnt/<pool>/appdata auf dem Host nennt den Pool auch ohne Verweis in /mnt/user; dataset_sizes misst nur echte Dataset-Mounts."""
+    HOST = ([{"mount": m, "fstype": t, "dev": "0:1"} for m, t in (("/", "rootfs"), ("/mnt/user", "fuse.shfs"), ("/mnt/tank", "zfs"),
+             ("/mnt/tank/appdata", "zfs"), ("/mnt/tank/medien", "zfs"), ("/mnt/disk1/medien", "xfs"), ("/mnt/user/x", "zfs"),
+             ("/mnt/tank/bös", "zfs"), ("/mnt/fast/data", "btrfs"))], False)
+
+    def setUp(self):
+        a._SHARE_MEMO.clear()
+        a._DATASET_MEMO.clear()
+        self.d = tempfile.mkdtemp()
+        self.user = os.path.join(self.d, "user")
+        os.makedirs(self.user)
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        a._SHARE_MEMO.clear()
+        a._DATASET_MEMO.clear()
+
+    def test_host_share_mounts_nur_pools_und_sichere_namen(self):
+        m = a._host_share_mounts(self.HOST)
+        self.assertEqual(m, {"appdata": ("tank", "zfs"), "medien": ("tank", "zfs"), "data": ("fast", "btrfs")})
+        self.assertEqual(a._host_share_mounts(([], True)), {})      # nur eigene Liste: nichts behaupten
+
+    def test_share_location_zustaende(self):
+        with patch.object(a, "CACHE_ROOTS", [os.path.join(self.d, "keincache")]):
+            # gar nicht da, Host kennt das Dataset → Pool nennen
+            self.assertEqual(a.share_location("appdata", self.user, mounts=self.HOST), {"state": "pool_missing", "path": "", "pool": "tank"})
+            # gar nicht da, kein Dataset → missing
+            self.assertEqual(a.share_location("appdata", self.user, mounts=([], False))["state"], "missing")
+            # Ordner da → ok
+            os.makedirs(os.path.join(self.user, "appdata"))
+            loc = a.share_location("appdata", self.user, mounts=self.HOST)
+            self.assertEqual((loc["state"], loc["path"]), ("ok", os.path.join(self.user, "appdata")))
+            # Datei statt Ordner → not_dir
+            open(os.path.join(self.user, "docker"), "w").close()
+            self.assertEqual(a.share_location("docker", self.user, mounts=([], False))["state"], "not_dir")
+            # Verweis ausserhalb /mnt → link_outside; Verweis auf fehlenden Pool → pool_missing (wie 1.20.9)
+            os.symlink("/etc/nirgends", os.path.join(self.user, "apps"))
+            self.assertEqual(a.share_location("apps", self.user, mounts=([], False))["state"], "link_outside")
+            os.symlink("/mnt/nvme/media", os.path.join(self.user, "media"))
+            self.assertEqual(a.share_location("media", self.user, mounts=([], False)), {"state": "pool_missing", "path": "", "pool": "nvme"})
+
+    def test_appdata_sizes_und_discover_nennen_dataset_pool(self):
+        with patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", []), \
+                patch.object(a, "CACHE_ROOTS", [os.path.join(self.d, "keincache")]), \
+                patch.object(a, "host_mounts", lambda proc_dir=None: self.HOST):
+            r = a.AppdataSizes(ttl=0).get()
+            self.assertFalse(r["available"])
+            self.assertEqual(r.get("pool_missing"), "tank")
+            res = a.Discover(clock=time.monotonic)._pool({"available": False, "services": []}, [])
+            self.assertEqual(res.get("pool_missing"), "tank")
+        a._SHARE_MEMO.clear()
+        with patch.object(a, "FILES_ROOT", self.user), patch.object(a, "DISCOVER_ROOTS", []), \
+                patch.object(a, "CACHE_ROOTS", [os.path.join(self.d, "keincache")]), \
+                patch.object(a, "host_mounts", lambda proc_dir=None: ([], False)):
+            r = a.AppdataSizes(ttl=0).get()
+            self.assertNotIn("pool_missing", r)
+            self.assertEqual(r.get("appdata_state"), "missing")
+
+    def test_today_liefert_appdata_state(self):
+        src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
+        self.assertIn('"appdata_state": self._appdata_loc()["state"]', src)
+        self.assertIn('**({"dataset_sizes": dataset_sizes_cached()} if dataset_sizes_on() else {})', src)
+
+    def test_dataset_sizes_schalter_aus_und_hintergrund(self):
+        """Review 2.121.3: aus, solange die App es nicht nutzt (DATASET_SIZES=1 schaltet ein); an: nie die Anfrage blockieren."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DATASET_SIZES", None)
+            self.assertFalse(a.dataset_sizes_on())
+            os.environ["DATASET_SIZES"] = "1"
+            self.assertTrue(a.dataset_sizes_on())
+            os.environ.pop("DATASET_SIZES", None)
+        gate = threading.Event()
+        def slow(*_a, **_k):
+            gate.wait(5)
+            return {"medien": 7}
+        with patch.object(a, "dataset_sizes", slow):
+            t0 = time.monotonic()
+            self.assertEqual(a.dataset_sizes_cached(), {})            # erster Aufruf: sofort, noch leer
+            self.assertLess(time.monotonic() - t0, 1.0)
+            gate.set()
+            self.assertEqual(a.dataset_sizes_cached(wait=5), {"medien": 7})
+        a._DATASET_MEMO.clear()
+
+    def test_dataset_sizes_gesamtfrist(self):
+        base = os.path.join(self.d, "host-mnt")
+        os.makedirs(os.path.join(base, "tank", "appdata"))
+        with patch.object(a.os.path, "ismount", lambda p: True), \
+                patch.object(a, "_statvfs", lambda p, t=None: {"used": 1}):
+            self.assertEqual(a.dataset_sizes(self.HOST, base=base, budget=-1), {})   # Frist schon vorbei: nichts messen
+
+    def test_dataset_sizes_nur_echte_mounts(self):
+        base = os.path.join(self.d, "host-mnt")
+        os.makedirs(os.path.join(base, "tank", "appdata"))     # nur ein Ordner, kein eigener Einhängepunkt
+        # ohne Einhängepunkt: nie den Wert des ganzen Pools liefern
+        self.assertEqual(a.dataset_sizes(self.HOST, base=base), {})
+        # Einhängepunkt (simuliert): statvfs-Wert übernehmen, nur zfs
+        with patch.object(a.os.path, "ismount", lambda p: True), \
+                patch.object(a, "_statvfs", lambda p, t=None: {"used": 4096, "size": 1, "free": 1, "dev": "0:1"}):
+            self.assertEqual(a.dataset_sizes(self.HOST, base=base), {"appdata": 4096})
+        with patch.object(a.os.path, "ismount", lambda p: True), patch.object(a, "_statvfs", lambda p, t=None: {"timeout": True}):
+            self.assertEqual(a.dataset_sizes(self.HOST, base=base), {})
 
 
 if __name__ == "__main__":
