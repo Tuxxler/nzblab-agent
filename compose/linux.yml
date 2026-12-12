@@ -30,7 +30,7 @@ services:
       # NZBLAB_HTTP: "0"              # ab 1.20.0: Klartext-HTTP abschalten, nur noch HTTPS (Standard 1: alte Apps laufen in der Übergangszeit weiter)
       # NZBLAB_TLS_SAN: "192.0.2.10,nas.example"   # ab 1.20.0: weitere Namen/Adressen im eigenen Zertifikat (z. B. die LAN-Adresse des NAS im Bridge-Netz)
       # DISCOVER_KEYS: "0"   # ab 1.16.0: API-Keys der Dienste nicht aus appdata lesen (Standard: nur 30 Min. nach dem Start und nur über HTTPS, ab 1.20.0; «always» = immer)
-      # DISCOVER_ROOTS: "/host/fs/appdata"   # Ordner mit den Einstellungen deiner Container (nur lesend eingebunden)
+      # DISCOVER_ROOTS: "/host/fs/stacks"   # Ordner mit den Einstellungen deiner Container (nur lesend eingebunden). Ohne die Variable sucht der Agent unter /host/fs nur «appdata», «apps», «docker», «stacks» und «compose»; mehrere Ordner mit Komma trennen
     volumes:
       # Pflicht: hier speichert der Agent Token und Verlauf, sonst gibt es nach jedem Update einen neuen Token
       - ./nzblab-agent-config:/config                   # Verlauf, Datei-Index, token.txt (lesen/schreiben, gehört 65534)

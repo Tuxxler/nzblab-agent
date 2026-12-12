@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "ok"
+    },
+    "discover": {
+      "pool": "",
+      "state": "ok"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "ok"
+    }
+  },
+  "hinweis": "",
+  "id": "T1",
+  "platform": "truenas",
+  "titel": "TrueNAS, Pool tank nach /host/mnt/user, Dataset apps"
+}

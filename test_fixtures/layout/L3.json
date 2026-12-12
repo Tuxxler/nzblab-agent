@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "env_missing"
+    },
+    "discover": {
+      "pool": "",
+      "state": "env_missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "env_missing"
+    }
+  },
+  "hinweis": "DISCOVER_ROOTS",
+  "id": "L3",
+  "platform": "linux",
+  "titel": "Debian, DISCOVER_ROOTS zeigt ins Leere"
+}

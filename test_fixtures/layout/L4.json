@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "missing"
+    },
+    "discover": {
+      "pool": "",
+      "state": "missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "missing"
+    }
+  },
+  "hinweis": "DISCOVER_ROOTS",
+  "id": "L4",
+  "platform": "linux",
+  "titel": "Debian, nichts eingebunden"
+}

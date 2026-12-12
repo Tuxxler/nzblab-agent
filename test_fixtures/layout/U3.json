@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "nvme",
+      "state": "pool_missing"
+    },
+    "discover": {
+      "pool": "nvme",
+      "state": "pool_missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "nvme",
+      "state": "pool_missing"
+    }
+  },
+  "hinweis": "",
+  "id": "U3",
+  "platform": "unraid",
+  "titel": "Unraid, appdata exklusiv auf nvme, nvme fehlt im Container"
+}

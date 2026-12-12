@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "ok"
+    },
+    "discover": {
+      "pool": "",
+      "state": "ok"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "ok"
+    }
+  },
+  "hinweis": "",
+  "id": "L1",
+  "platform": "linux",
+  "titel": "Debian, appdata unter /host/fs/appdata (DISCOVER_ROOTS)"
+}

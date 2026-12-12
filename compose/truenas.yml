@@ -16,14 +16,14 @@ services:
       # TZ: "Europe/Zurich"   # Beispiel: nur setzen, wenn Zeiten im Log falsch sind; deine eigene Zeitzone eintragen
       PUID: "8099"          # eigene, sonst unbenutzte Nummer (nicht 568 «apps» wie die anderen Apps); 0 = root nur im Notfall (nicht empfohlen)
       PGID: "568"
-      FILES_EXCLUDE: "ix-applications,.ix-apps,.system,apps"
+      FILES_EXCLUDE: "ix-applications,.ix-apps,.system,appdata,apps,docker"
       CACHE_ROOTS: ""       # TrueNAS hat keinen Unraid-Cache
       # NZBLAB_LAN: "1"     # ab 1.18.0 Standard AUS: Heimnetz-Suche (alle 30 Min ein leeres UDP-Paket an jede Adresse des /24-Netzes, Reverse-DNS, Push bei neuen Geräten)
       # NZBLAB_NTFY_ALL: "1"  # ab 1.18.0: ntfy (NTFY_URL) auch für Info-Meldungen. Standard 0 = nur Kritisches (Platte/Array/Hitze)
       # NZBLAB_HTTP: "0"              # ab 1.20.0: Klartext-HTTP abschalten, nur noch HTTPS (Standard 1: alte Apps laufen in der Übergangszeit weiter)
       # NZBLAB_TLS_SAN: "192.0.2.10,nas.example"   # ab 1.20.0: weitere Namen/Adressen im eigenen Zertifikat (z. B. die LAN-Adresse des NAS im Bridge-Netz)
       # DISCOVER_KEYS: "0"   # ab 1.16.0: API-Keys der Dienste nicht aus appdata lesen (Standard: nur 30 Min. nach dem Start und nur über HTTPS, ab 1.20.0; «always» = immer)
-      # DISCOVER_ROOTS: ""  # leer = /host/mnt/user/apps (eigene Datasets); Katalog-Apps: /mnt/.ix-apps/app_mounts zusätzlich :ro einbinden und DISCOVER_ROOTS setzen
+      # DISCOVER_ROOTS: ""  # leer = der Agent sucht selbst: /host/mnt/user/apps (eigene Datasets) und /host/ix-apps (Katalog-Apps, unten); nur setzen, wenn deine Ordner anders heissen
     volumes:
       # Pflicht: hier speichert der Agent Token und Verlauf, sonst gibt es nach jedem Update einen neuen Token
       - /mnt/tank/apps/nzblab-agent:/config             # Verlauf, Datei-Index, token.txt (lesen/schreiben)
@@ -32,6 +32,8 @@ services:
       - /etc/hostname:/host/etc/hostname:ro                # Name des NAS (sonst zeigt die App die Container-Kennung)
       - /etc/localtime:/host/etc/localtime:ro            # richtige Uhrzeit in den Logs (Zeitzone des NAS)
       - /mnt/tank:/host/mnt/user:ro                     # Pool nur lesend: Datei-Index und Suche
+      - /mnt/.ix-apps/app_mounts:/host/ix-apps:ro       # nur lesend: Einstellungen der Katalog-Apps (Sonarr, SABnzbd …), damit der Agent sie von selbst findet
+      # - /mnt/fast:/host/mnt/fast:ro                   # zweiter Pool (Name «fast» ersetzen), z. B. wenn deine Apps nicht auf «tank» liegen
     read_only: true
     tmpfs:
       - /tmp

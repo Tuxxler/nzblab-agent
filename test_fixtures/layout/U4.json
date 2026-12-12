@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "tank",
+      "state": "pool_missing"
+    },
+    "discover": {
+      "pool": "tank",
+      "state": "pool_missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "tank",
+      "state": "pool_missing"
+    }
+  },
+  "hinweis": "",
+  "id": "U4",
+  "platform": "unraid",
+  "titel": "Unraid, ZFS-Dataset /mnt/tank/appdata ohne Verweis, tank fehlt"
+}

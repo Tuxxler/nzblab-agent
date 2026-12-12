@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "ok"
+    },
+    "discover": {
+      "pool": "",
+      "state": "ok"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "ok"
+    }
+  },
+  "hinweis": "",
+  "id": "S2",
+  "platform": "synology",
+  "titel": "Synology, Ordner «Docker» gross geschrieben"
+}

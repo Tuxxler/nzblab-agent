@@ -2,13 +2,34 @@
 
 **English** · [Deutsch](README.de.md)
 
+## NASlab at a glance
+
+**NASlab tells you if your NAS is fine, and what to do if it is not.** An Android app for Unraid (fully supported) plus TrueNAS, Synology and Linux (beta). NAS health comes first; downloads and media are a bonus. No ads, no account, no tracking.
+
+<p>
+<img src="docs/img/en-home.png" width="200" alt="NASlab home screen with open tasks and key figures">
+<img src="docs/img/en-nas-check.png" width="200" alt="NAS check with five pillars">
+<img src="docs/img/en-problem.png" width="200" alt="A problem explained step by step">
+</p>
+
+**This repo is the NASlab agent**: a small container on your NAS that measures around the clock (temperatures, CPU per core, GPU, memory, disk activity, top processes; optionally SMART and logs) and keeps the history, even while your phone sleeps. It is optional; the app also works without it.
+- **Read-only:** host paths are mounted read-only, it writes only to its own `/config` folder and never changes anything on your NAS.
+- **Open source:** GNU AGPL-3.0-only, see [`LICENSE`](LICENSE).
+
+**Install in 3 steps** (image `ghcr.io/tuxxler/nzblab-agent:latest`, amd64 and arm64):
+1. Unraid: Docker › Template repositories › `https://github.com/Tuxxler/unraid-templates` › Save, then Add Container › "NASlab-Agent". Others: `docker compose up -d` with [`docker-compose.yml`](docker-compose.yml) or the files in [`compose/`](compose/) (TrueNAS, Synology, Linux).
+2. Read the token once from the container log.
+3. In the app: Settings › Server connections › NASlab agent, enter `https://<NAS-IP>:8099` and the token.
+
+**Links:** [NASlab on Google Play](https://play.google.com/store/apps/details?id=ch.nzblab.app) · [Website](https://tuxxler.github.io/nzblab/en/) · details below.
+
 ## Overview
 
 **What it is.** A small, free and open-source service for your NAS that measures around the clock and feeds the NASlab Android app: temperatures of all sensors, CPU load (total and per core), GPU (graphics and media engine; the media engine transcodes video for Plex), memory, disk activity (when a disk spins up after a pause) and the top CPU processes. 8 days at full resolution (every 30 s), 2 years of hourly values. Optional parts: SMART, logs, backup status, service discovery ("everything connected in one minute"), file index, duplicate finder. The agent is optional; the app also works without it.
 
 **What it reads.** Host data through read-only mounts (`/proc`, `/sys`, your shares, optionally logs and SMART). It writes only to its own `/config` folder (history and token). It never changes anything on the NAS. Reading service API keys for auto-connect is on by default and can be turned off with `DISCOVER_KEYS=0`.
 
-**Getting the app.** The NASlab Android app is coming to the Google Play Store in the next few days. Until then it is in a closed test: see <https://tuxxler.github.io/nzblab/en/#play>.
+**Getting the app.** The NASlab Android app is available on Google Play: <https://play.google.com/store/apps/details?id=ch.nzblab.app>.
 
 **Install.** Image: `ghcr.io/tuxxler/nzblab-agent:latest` (amd64 and arm64). The image, container and folder names stay `nzblab-agent`.
 - Unraid: Docker › "Template repositories" › `https://github.com/Tuxxler/unraid-templates` › Save, then Docker › Add Container › template "NASlab-Agent" (the template is also in `unraid/nzblab-agent.xml`). Once it is approved in Community Apps, you can also install it via Apps › search "NASlab-Agent".
@@ -103,6 +124,51 @@ default `@eaDir,#recycle,#snapshot`), `CACHE_ROOTS` (empty = no cache).
 Optional: push notification on overheating while you are away: variable `NTFY_URL` = `https://ntfy.sh/<long-secret-word>` and subscribe
 to the same topic in the app's "ntfy". Threshold: `HEAT_ALERT_C` (default 95 °C) and `HEAT_ALERT_MINUTES` (default 5 minutes). From 1.18.0 ntfy sends
 only critical things by default (see section 1.18.0, `NZBLAB_NTFY_ALL`).
+
+## Own folders (from 1.21)
+
+Everything about folders in one place. The agent detects the platform itself (`platform` in `/api/info` and `/api/layout`: `unraid`, `truenas`,
+`synology`, `linux`, `unknown`) and `GET /api/layout` (API level 18, token required) lists what it sees and what is missing, with the
+host path to add. The app shows this list under Setup. **Never mount all of `/mnt` or `/`**: only single folders, read-only.
+
+| Path in the container | Needed for | Template |
+|---|---|---|
+| `/config` | token, history, file index (read/write, mandatory) | all |
+| `/host/mnt/user` | shares and file index (`FILES_ROOT`) | Unraid, TrueNAS, Synology |
+| `/host/mnt/<pool>` | an extra pool (TrueNAS `fast`, Unraid pools other than `cache`) | optional |
+| `/host/mnt/cache` | mover view | Unraid |
+| `/host/fs/<name>` | folders of your choice (usage, file index) | Linux |
+| `/host/ix-apps` | TrueNAS catalog apps (Sonarr, SABnzbd ...), read-only | TrueNAS |
+| `/host/sys`, `/host/proc` | sensors, disks, CPU, RAM, network | all |
+| `/host/os-release`, `/host/etc/hostname`, `/host/etc/localtime` | system name, NAS name, time zone | Linux (os-release), the others |
+| `/host/notifications` | Unraid notifications | Unraid |
+| `/host/log` | system log for "Today" (only with `NZBLAB_LOGS=1`) | optional |
+| `/host/docker/containers` | container names (`PUID=0`) | optional |
+| `/host/docker-root` | usage of the Docker data folder | optional |
+| `/host/boot/config/wireguard` | WireGuard names | Unraid, optional |
+
+Variables for folders (all paths are container paths; the defaults fit the templates, set them only if you mounted something elsewhere):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FILES_ROOT` | `/host/mnt/user` | root of the file index (Linux template: `/host/fs`) |
+| `FILES_EXCLUDE` | per platform (Unraid `appdata,system,domains,isos`, Synology `@*,#*,appdata,apps,docker`, TrueNAS `ix-applications,.ix-apps,.system,appdata,apps,docker`, Linux `appdata,apps,docker,stacks,compose`; platform `unknown` = like Unraid). On Synology, TrueNAS and Linux always included: every folder the agent looks for as an app folder (container settings stay out of the index); on Unraid only appdata, because “apps” or “docker” can be normal shares there | top-level folders the index skips; a value you set wins |
+| `DISCOVER_ROOTS` | empty | folders with the settings of your services (comma-separated); if set, it replaces the automatic search. A wrong path is reported |
+| `CACHE_ROOTS` | `/host/mnt/cache` | cache pools for the mover view (empty = none) |
+| `CONFIG_DIR` | `/config` | where token and history are stored |
+| `HOST_SYS`, `HOST_PROC` | `/host/sys`, `/host/proc` | sensors and processes of the host (if missing: the container's own `/sys`, `/proc`) |
+| `HOST_FS` | `/host/fs` | folders for usage on Linux |
+| `HOST_OS_RELEASE`, `HOST_HOSTNAME_FILE`, `HOST_LOCALTIME_FILE` | `/host/os-release`, `/host/etc/hostname`, `/host/etc/localtime` | the single files of the host |
+| `NOTIFY_DIR`, `LOG_DIR` | `/host/notifications`, `/host/log` | Unraid notifications, system log |
+| `DOCKER_DIR`, `DOCKER_ROOT` | `/host/docker/containers`, `/host/docker-root` | container names, Docker data folder |
+| `WG_CONFIG_DIR` | `/host/boot/config/wireguard` | WireGuard names |
+| `PRICES_FILE` | empty | external price list |
+| `MEDIA_MOVIE_DIRS`, `MEDIA_SERIES_DIRS` | automatic | your own movie and series folders (relative to the file index root) |
+| `DATASET_SIZES` | `0` | ZFS dataset sizes (1 = on) |
+
+On Linux the agent does not guess below `/host/fs`: it looks for `appdata`, `apps`, `docker`, `stacks` and `compose`, otherwise it asks you
+for `DISCOVER_ROOTS`. On TrueNAS with apps on a second pool, add `/mnt/<pool>:/host/mnt/<pool>:ro` (the template has an example line).
+Environment variables for everything else (token, ntfy, SMART, logs, network, limits) are described in the sections of their features.
 
 ## Linux (Debian, Ubuntu …) (from 1.14.0)
 
@@ -205,6 +271,7 @@ bearer tokens, cookie lines, keys and passwords, long random strings). The token
 | `GET /api/ping` | is the agent alive? From 1.13.0 also `config_persistent` (`false` = `/config` is lost on update), from 1.15.0 `api_level` and `sampling_ok`, nothing else |
 | `GET /api/hello?nonce=<32 hex characters>` | without token, from 1.11.0: the app's home-network check, see below |
 | `GET /api/info` | version, hostname, measuring interval, measuring since; from 1.13.0 `config_persistent`, `token_source` (`env`, `file`, `new`) and `warnings` (`[{"code": "config_not_persistent", "de": …, "en": …}]`, with the fix); from 1.14.0 `host_os` (os-release mounted) and `host_fs` (folders under `/host/fs`); from 1.15.0 `api_level` (number, 15), `features` (enabled extras: `boots`, `disktemps`, `health`, `smart`, `backups`, `raid`, `net`, `logs`; from 1.16.0 `discover` and `discover_keys`, `api_level` 16), `last_boot`, `boots_7d`, `sampling_ok` |
+| `GET /api/layout` | From 1.21 (API level 18): one checklist "what the agent sees and what is missing": `platform` (unraid, truenas, synology, linux, unknown) and `checks` (files, apps, pools, docker, notify, syslog, hostname, config, sys, proc), each with `state`, `env`, `container`, `host` (host path from the mount tables, otherwise empty), `pool`; apps also has `hint`. Token required, no list of shares. `/api/info` has `platform` from 1.21 |
 | `GET /api/now` | current values (measured anew at most every 2 s) |
 | `GET /api/history?hours=24` | up to 192 h all measurements, beyond that hourly values (`res=hour` forces hourly values) |
 | `GET /api/today?hours=24` | "Today": events from all sources, newest first, with a summary and which sources are missing |
@@ -256,7 +323,7 @@ python3 test_agent.py        # in the folder with nzblab_agent.py (in the app re
 ## File index (from 1.1.0)
 
 With the path `/host/mnt/user` (read-only), the agent builds an index of all folders and files of the shares once a day at night (3 am NAS local time, `FILES_AT_HOUR`; from 1.20.6, before every 6 hours)
-(without `appdata`, `system`, `domains`, `isos`; changeable with `FILES_EXCLUDE`, interval in hours with `FILES_EVERY_HOURS`, e.g. 168 = once a week; below 24 without a fixed hour).
+(without `appdata`, `apps`, `docker`, `system`, `domains`, `isos`, other systems see `FILES_EXCLUDE`; changeable with `FILES_EXCLUDE`, interval in hours with `FILES_EVERY_HOURS`, e.g. 168 = once a week; below 24 without a fixed hour).
 The app then searches directly in it. Endpoints: `GET /api/files/status`, `GET /api/files/search?q=…`, `POST /api/files/refresh`.
 From 1.20.11: `FILES_EXCLUDE` ignores case (`AppData`, `System` or `ISOs` are excluded like `appdata`, `system`, `isos`); `/api/files/status` → `pools_missing` = `{share: pool}` for exclusive shares whose pool is missing in the container (empty = `{}`); if `/host/mnt/user` is missing and `FILES_ROOT` is not set, the agent uses the place where `/mnt/user` (fuse.shfs) is mounted (log line at start).
 
@@ -423,6 +490,10 @@ Full text: [`LICENSE`](LICENSE).
 
 Features and fixes by agent version.
 
+### From 1.21: same for everyone
+- **One search for appdata, apps and docker** on Unraid, TrueNAS, Synology and Linux (`/api/today`, `/api/appdata`, `/api/discover` and the SABnzbd history now say the same); upper and lower case do not matter; extra pools under `/host/mnt/<pool>`; TrueNAS catalog apps via `/host/ix-apps` (new line in the TrueNAS template, read-only).
+- **New:** `GET /api/layout` (API level 18) and `platform` in `/api/info`; `FILES_EXCLUDE` default per platform. See "Own folders".
+
 ### From 1.20.13: ZFS datasets per share
 - **appdata on a ZFS dataset:** `/api/appdata`, `/api/discover` and `/api/today` now name the pool even when `/mnt/user/appdata` is missing in the container but the host has its own dataset `/mnt/<pool>/appdata` (`pool_missing`). Otherwise `appdata_state` gives the reason: `missing` (not there, usually only single shares mounted instead of all of `/mnt/user`), `not_dir`, `link_outside` (link that does not point to `/mnt/<pool>/…`). `/api/today` also has `appdata_state` (`ok` when found).
 - **Size per dataset:** `/api/files/status` → `dataset_sizes` = used space of each ZFS dataset `/mnt/<pool>/<share>` (without snapshots and child datasets), measured with `statvfs` in the background (at most 10 s, the request never waits), only with `DATASET_SIZES=1` (off by default, the app does not use it yet) and only where the pool is mounted read-only to `/host/mnt/<pool>` and the share is its own mount there. Remembered for 5 minutes.
@@ -516,7 +587,7 @@ Optional (own Compose block in `docker-compose.yml`):
 | S SMART | `NZBLAB_SMART=1` (`NZBLAB_SMART_MINUTES`, default 60) | `smartctl --scan` and `smartctl --json -a -n standby` per disk: model, serial number, power-on hours, reallocated, pending and uncorrectable sectors, CRC and media errors, wear, temperature. Never self-tests, never writes, sleeping disks stay asleep | `devices:` each disk, `cap_add: SYS_RAWIO` (NVMe additionally `SYS_ADMIN`), start as root with PUID (not `user:`) |
 | L Logs | `NZBLAB_LOGS=1` | ("Today" also needs the switch, from 1.18.0, redacted) error/warning lines of the last hours from `syslog`, `messages`, `kern.log`, `daemon.log` (text files; journald binary files not) | `/var/log:/host/log:ro` |
 | N Home network | `NZBLAB_LAN=1` (default off, from 1.18.0) | Device list of the home network: every 30 min an empty UDP packet to each address of the /24 network, ARP table, reverse DNS, push for new devices. Routers/IDS may report this as a port scan | `/proc:/host/proc:ro` (or host network) |
-| B2 Backups | `NZBLAB_BACKUP_PATHS` | Repository folders (file names and times only) and log files | the paths `:ro` |
+| B2 Backups | `NZBLAB_BACKUP_PATHS` | Repository folders (file names and times only) and log files | the paths `:ro`, e.g. under `/host/backup/<name>` |
 
 **SMART and permissions:** smartctl needs root and `CAP_SYS_RAWIO`. So that the agent itself still runs without privileges, it
 starts (when started as root, `NZBLAB_SMART=1`) a small helper process before switching to PUID, which stays root and accepts only two commands over a
@@ -563,11 +634,11 @@ exist (`apiKey: null`, `code: "keys_off"`), `features` contains only `discover`,
 
 Lidarr, Readarr, Whisparr and other services are not reported.
 
-**Where it searches:** `DISCOVER_ROOTS` (container paths, comma-separated), otherwise `<FILES_ROOT>/appdata` (Unraid: `/mnt/user` →
-`/host/mnt/user`, already in the template); if that does not exist `<FILES_ROOT>/apps` (TrueNAS, own datasets as in
-`compose/truenas.yml`) and `<FILES_ROOT>/docker` (Synology `/volume1/docker`). TrueNAS catalog apps live under
-`/mnt/.ix-apps/app_mounts`: if needed also mount it read-only and set `DISCOVER_ROOTS`. The agent has no
-`docker.sock` and needs none.
+**Where it searches:** `DISCOVER_ROOTS` (container paths, comma-separated), otherwise from 1.21 all of these (upper and lower case do not matter, every
+folder found counts): `appdata`, `apps` and `docker` under `<FILES_ROOT>` (Unraid `/mnt/user` → `/host/mnt/user`, TrueNAS own datasets as in
+`compose/truenas.yml`, Synology `/volume1/docker`), the same names in every extra pool mounted as `/host/mnt/<pool>`, under `/host/fs`
+(Linux) also `stacks` and `compose`, and the TrueNAS catalog apps in `/host/ix-apps` (the TrueNAS template mounts
+`/mnt/.ix-apps/app_mounts` there, read-only). More in "Own folders" below. The agent has no `docker.sock` and needs none.
 
 **Limits and security:**
 

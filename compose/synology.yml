@@ -3,7 +3,7 @@
 # 2. Container Manager › Projekt › Erstellen › Name «nzblab-agent», Pfad /docker/nzblab-agent,
 #    Quelle «docker-compose.yml erstellen» › diesen Text einfügen › Weiter › Fertig.
 # Token: Container Manager › Container › nzblab-agent › Protokoll: Zeile «NZBLab-Agent Token: …»
-# Mehrere Volumes: weitere Zeilen wie «/volume2:/host/mnt/volume2:ro» sind möglich, der Index sieht aber nur /host/mnt/user.
+# Mehrere Volumes: weitere Zeilen wie «/volume2:/host/mnt/volume2:ro» sind möglich; der Agent sucht dort auch den Ordner «docker», der Datei-Index sieht aber nur /host/mnt/user.
 # Code und Anleitung (Open Source, AGPL-3.0): https://github.com/Tuxxler/nzblab-agent
 # Ab 1.15.0 freiwillige Zusätze (SMART, Log-Auszüge, Backups, Netz-Messung aus): Blöcke S, L, B2 in ../docker-compose.yml.
 # Was auf Synology geht (Prüfung 10.11.2026): System, RAM, Netz, Neustarts, RAID (mdadm/btrfs), Datei-Index, Dienste finden.
@@ -23,14 +23,14 @@ services:
       # wegen DSM-ACLs Ordner nicht lesen kann, und davon wird abgeraten (root im Container = mehr Folgen bei einem Fehler).
       PUID: "8099"
       PGID: "100"
-      FILES_EXCLUDE: "@*,#*,docker"
+      FILES_EXCLUDE: "@*,#*,appdata,apps,docker"
       CACHE_ROOTS: ""
       # NZBLAB_LAN: "1"     # ab 1.18.0 Standard AUS: Heimnetz-Suche (alle 30 Min ein leeres UDP-Paket an jede Adresse des /24-Netzes, Reverse-DNS, Push bei neuen Geräten)
       # NZBLAB_NTFY_ALL: "1"  # ab 1.18.0: ntfy (NTFY_URL) auch für Info-Meldungen. Standard 0 = nur Kritisches (Platte/Array/Hitze)
       # NZBLAB_HTTP: "0"              # ab 1.20.0: Klartext-HTTP abschalten, nur noch HTTPS (Standard 1: alte Apps laufen in der Übergangszeit weiter)
       # NZBLAB_TLS_SAN: "192.0.2.10,nas.example"   # ab 1.20.0: weitere Namen/Adressen im eigenen Zertifikat (z. B. die LAN-Adresse des NAS im Bridge-Netz)
       # DISCOVER_KEYS: "0"   # ab 1.16.0: API-Keys der Dienste nicht aus appdata lesen (Standard: nur 30 Min. nach dem Start und nur über HTTPS, ab 1.20.0; «always» = immer)
-      # DISCOVER_ROOTS: ""  # leer = /host/mnt/user/docker (= /volume1/docker)
+      # DISCOVER_ROOTS: ""  # leer = der Agent sucht selbst /host/mnt/user/docker (= /volume1/docker); nur setzen, wenn dein Ordner anders heisst
     volumes:
       # Pflicht: hier speichert der Agent Token und Verlauf, sonst gibt es nach jedem Update einen neuen Token
       - /volume1/docker/nzblab-agent:/config            # Verlauf, Datei-Index, token.txt (lesen/schreiben)

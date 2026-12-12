@@ -35,10 +35,10 @@ services:
       # FILES_ROOT: "/host/fs"
       # CACHE_ROOTS: ""
       # --- C (TrueNAS SCALE):
-      # FILES_EXCLUDE: "ix-applications,.ix-apps,.system,apps"
+      # FILES_EXCLUDE: "ix-applications,.ix-apps,.system,appdata,apps,docker"
       # CACHE_ROOTS: ""
       # --- D (Synology DSM):
-      # FILES_EXCLUDE: "@*,#*,docker"
+      # FILES_EXCLUDE: "@*,#*,appdata,apps,docker"
       # CACHE_ROOTS: ""
       # --- S (SMART, freiwillig): siehe Block S unten
       # NZBLAB_SMART: "1"

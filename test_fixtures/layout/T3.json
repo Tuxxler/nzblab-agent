@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "fast",
+      "state": "pool_missing"
+    },
+    "discover": {
+      "pool": "fast",
+      "state": "pool_missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "fast",
+      "state": "pool_missing"
+    }
+  },
+  "hinweis": "",
+  "id": "T3",
+  "platform": "truenas",
+  "titel": "TrueNAS, apps auf fast, fast fehlt im Container"
+}

@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "missing"
+    },
+    "discover": {
+      "pool": "",
+      "state": "missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "missing"
+    }
+  },
+  "hinweis": "ix-apps",
+  "id": "T5",
+  "platform": "truenas",
+  "titel": "TrueNAS, nur Katalog-Apps, ohne Einbindung"
+}

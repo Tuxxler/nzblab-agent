@@ -16,6 +16,7 @@ from http.server import ThreadingHTTPServer
 
 import nzblab_agent as a
 import unittest.mock
+from testhelp import Server115      # 1.21: gemeinsam mit test_layouts.py
 from unittest.mock import patch
 
 a.KEYS_REQUIRE_TLS = False      # die alten Tests sprechen Klartext; die TLS-Tests von 1.20.0 schalten es mit patch.object wieder an
@@ -154,7 +155,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.20.13")
+        self.assertEqual(info["version"], "1.21.0")
         srv.shutdown()
 
 
@@ -2049,31 +2050,6 @@ def fixture(name):
         return f.read()
 
 
-class Server115:
-    """Agent-Server auf einem freien Port für die Tests von 1.15.0."""
-
-    def __init__(self, store=None, **kw):
-        self.store = store or a.Store(":memory:")
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), a.make_handler(self.store, lambda: {}, "geheim", **kw))
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.port = self.srv.server_port
-
-    def get(self, path, tok="geheim", headers=None):
-        h = dict(headers or {})
-        if tok:
-            h["Authorization"] = f"Bearer {tok}"
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as r:
-                return r.status, json.loads(r.read()), r.headers
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read() or b"{}"), e.headers
-
-    def close(self):
-        self.srv.shutdown()
-        self.srv.server_close()
-
-
 class Agent115Test(unittest.TestCase):
     """1.15.0: Neustarts, Plattentemperaturen, Netz, SMART, Backups, RAID, Logs, Token-Bremse, Grössenlimit, Gesundheit."""
 
@@ -2112,7 +2088,7 @@ class Agent115Test(unittest.TestCase):
             code, info, _ = srv.get("/api/info")
             for k in ("api_level", "features", "last_boot", "boots_7d", "sampling_ok"):
                 self.assertIn(k, info)
-            self.assertEqual(info["api_level"], 17)
+            self.assertEqual(info["api_level"], 18)
             self.assertIn("boots", info["features"])
             self.assertNotIn("smart", info["features"])
             self.assertNotIn("logs", info["features"])
@@ -2764,7 +2740,7 @@ class DiscoverTest(unittest.TestCase):
                 code, info, _ = srv.get("/api/info")
                 self.assertIn("discover", info["features"])
                 self.assertIn("discover_keys", info["features"])
-                self.assertEqual(info["api_level"], 17)
+                self.assertEqual(info["api_level"], 18)
                 with patch.object(a, "DISCOVER_KEYS", False):
                     code, info, _ = srv.get("/api/info")
                 self.assertIn("discover", info["features"])
@@ -5508,7 +5484,7 @@ class Agent1205Test(unittest.TestCase):
             self.assertIs(t.syslog_state(), True)
 
     def test_web_html_kennt_systemprotokoll_unlesbar(self):
-        html = open(os.path.join(os.path.dirname(os.path.abspath(a.__file__)), "web.html"), encoding="utf-8").read()
+        html = _read_text(os.path.join(os.path.dirname(os.path.abspath(a.__file__)), "web.html"))
         self.assertIn("unreadable: \"Systemprotokoll (freiwillig): Die Datei darf nur root lesen.", html)
         self.assertIn("PUID=0 gibt dem Container mehr Rechte, der Agent liest aber weiterhin nur.", html)
 
@@ -5664,7 +5640,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.20.13")
+            self.assertEqual(info["version"], "1.21.0")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5680,7 +5656,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.20.13:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.21.0:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -5867,9 +5843,10 @@ class Agent1209ExklusivTest(unittest.TestCase):
 
     def test_sab_und_dienste_suche_nutzen_share_dir(self):
         src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
-        self.assertIn('share_dir(f"{self.root}/{b}") for b in ("appdata", "apps", "docker")', src)
-        self.assertIn('main = share_dir(os.path.join(FILES_ROOT, "appdata"))', src)
-        self.assertIn('"appdata_pool_missing": share_pool_missing(', src)
+        # 1.21: alle Suchstellen laufen über locate_apps(); dort geht jeder Kandidat durch share_dir (Plan «Gleich für alle», B)
+        self.assertIn('target = share_dir(os.path.join(base, n))', src)
+        self.assertIn('return [r for r in locate_apps(self.root, fresh=True)["roots"] if os.path.isabs(r)]', src)
+        self.assertIn('"appdata_pool_missing": loc["pool"]', src)
         web = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"))
         self.assertIn("T.appdata_pool_missing", web)
 
@@ -6088,6 +6065,7 @@ class Agent1211WurzelnTest(unittest.TestCase):
             self.assertEqual([c["name"] for c in r["containers"]], ["sonarr"])
             # Unraid-Standard appdata geht vor, auch mit DISCOVER_ROOTS
             os.makedirs(os.path.join(self.user, "appdata", "anderes"))
+            a._SHARE_MEMO.clear()       # 1.21: locate_apps merkt das Ergebnis 45 s (sonst wäre der neue Ordner erst danach sichtbar)
             r = a.AppdataSizes(ttl=3600).get(wait=5)
             self.assertEqual(r["root"], os.path.join(self.user, "appdata"))
 
@@ -6226,7 +6204,9 @@ class Agent12013ZfsTest(unittest.TestCase):
 
     def test_today_liefert_appdata_state(self):
         src = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nzblab_agent.py"))
-        self.assertIn('"appdata_state": self._appdata_loc()["state"]', src)
+        # 1.21: ein Aufruf von _appdata_loc() (locate_apps) für beide Felder
+        self.assertIn('loc = self._appdata_loc()', src)
+        self.assertIn('"appdata_state": loc["state"]', src)
         self.assertIn('**({"dataset_sizes": dataset_sizes_cached()} if dataset_sizes_on() else {})', src)
 
     def test_dataset_sizes_schalter_aus_und_hintergrund(self):
@@ -6276,7 +6256,7 @@ if __name__ == "__main__":
 class Agent1208Test(unittest.TestCase):
     """1.20.8 (Tester): Plattenpreise auf der Browser-Seite ausgeblendet wie in der App (Code bleibt, Schalter aus)."""
     def test_preiskarte_aus(self):
-        web = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"); web = open(web, encoding="utf-8").read()
+        web = _read_text(os.path.join(os.path.dirname(os.path.abspath(__file__)), "web.html"))
         self.assertIn("const PRICES_SHOWN = false;", web)
         self.assertIn('if (!PRICES_SHOWN || !p || !p.available', web)
         self.assertIn("if (!PRICES_SHOWN) return;", web)

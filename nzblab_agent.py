@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.20.13"
+VERSION = "1.21.0"
 
 
 def env_num(name, default, kind=int):
@@ -70,9 +70,30 @@ HEAT_MINUTES = env_num("HEAT_ALERT_MINUTES", 5, int)
 NTFY_URL = os.environ.get("NTFY_URL", "").strip()          # z. B. https://ntfy.sh/mein-geheimes-thema
 IDLE_MIN = env_num("DISK_IDLE_MINUTES", 30, int)  # so lange ohne Zugriff gilt eine Platte als ruhend
 # Datei-Index: Freigaben des NAS (Vorlage: /mnt/user nur lesen nach /host/mnt/user), ohne Systemordner
+# 1.21: Test-Nähte (Standardwerte unverändert, keine Variablen): Tests lenken diese Pfade auf einen Scheinbaum um
+HOST_MNT = "/host/mnt"                      # Pools des Hosts, nur lesen (Vorlage: /mnt/<Pool> → /host/mnt/<Pool>)
+SELF_MOUNTINFO = "/proc/self/mountinfo"     # Einhängeliste des Containers selbst
+PROC_VERSION = "/proc/version"              # Kernel-Text (Plattform-Erkennung, ab Paket C)
+# 1.21: TrueNAS-Katalog-Apps (Host /mnt/.ix-apps/app_mounts, nur lesend eingebunden). Ist der Ordner da, sucht locate_apps() dort.
+HOST_IX_APPS = "/host/ix-apps"
 FILES_ROOT_ENV = os.environ.get("FILES_ROOT", "").strip()   # ausdrücklich gesetzt? Dann nie selbst umlenken (siehe unten)
 FILES_ROOT = FILES_ROOT_ENV or "/host/mnt/user"
-FILES_EXCLUDE = {x.strip() for x in os.environ.get("FILES_EXCLUDE", "appdata,system,domains,isos").split(",") if x.strip()}
+# 1.21: Standard je Plattform, wenn FILES_EXCLUDE nicht gesetzt ist (die Variable gewinnt immer). Unbekannt = Unraid.
+# Review C: jede Liste enthält alle Ordnernamen, die locate_apps() als App-Ordner sucht (appdata, apps, docker; unter Linux
+# zusätzlich stacks, compose), damit Einstellungen der Container (Schlüssel-Dateien, .env) nie in den Datei-Index kommen.
+# Wächter: test_layouts.LayoutPlattformTest.test_files_exclude_je_plattform
+FILES_EXCLUDE_DEFAULTS = {"unraid": "appdata,system,domains,isos",     # 1.21 (Nach-Review C+D): wie bis 1.20.x, «apps»/«docker» können auf Unraid normale Freigaben sein
+                          "synology": "@*,#*,appdata,apps,docker",
+                          "truenas": "ix-applications,.ix-apps,.system,appdata,apps,docker",
+                          "linux": "appdata,apps,docker,stacks,compose"}
+FILES_EXCLUDE = {x.strip() for x in os.environ.get("FILES_EXCLUDE", FILES_EXCLUDE_DEFAULTS["unraid"]).split(",") if x.strip()}
+FILES_EXCLUDE_FROM_ENV = "FILES_EXCLUDE" in os.environ
+
+
+def files_exclude_default(platform):
+    """1.21: Ausschluss-Liste des Datei-Index je Plattform (Menge), Unbekannt wie Unraid."""
+    txt = FILES_EXCLUDE_DEFAULTS.get(platform, FILES_EXCLUDE_DEFAULTS["unraid"])
+    return {x.strip() for x in txt.split(",") if x.strip()}
 
 
 def top_excluded(name, exclude):
@@ -82,10 +103,10 @@ def top_excluded(name, exclude):
     return any(n == x.lower() or (("*" in x or "?" in x) and fnmatch.fnmatchcase(n, x.lower())) for x in exclude)
 
 
-def own_mounts(mountinfo="/proc/self/mountinfo"):
+def own_mounts(mountinfo=None):
     """Einhängepunkte des Containers selbst: [{mount, root, dev, fstype, source}] (leer, wenn nicht lesbar). Nur lesen."""
     try:
-        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+        with open(mountinfo or SELF_MOUNTINFO, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return []
@@ -102,7 +123,53 @@ def own_mounts(mountinfo="/proc/self/mountinfo"):
     return out
 
 
-def shfs_root(mountinfo="/proc/self/mountinfo", host_mountinfo=None):
+HOST_PATH_MAX = 200
+
+
+def safe_host_path(p):
+    """1.21: Host-Pfad nur ausgeben, wenn er absolut ist, keine Steuerzeichen hat und höchstens HOST_PATH_MAX Zeichen lang ist."""
+    if not p or not p.startswith("/") or len(p) > HOST_PATH_MAX or any(ord(c) < 32 or ord(c) == 127 for c in p):
+        return ""
+    return os.path.normpath(p)
+
+
+def host_path_of(container_path, own=None, host=None):
+    """1.21: Wo liegt [container_path] auf dem Host? Aus den Einhängelisten abgeleitet, nie geraten: der eigene Einhängepunkt mit dem
+    längsten passenden Pfad gibt Gerät und Wurzel; der Einhängepunkt des Hosts mit demselben Gerät, dessen Wurzel diese Wurzel
+    enthält, gibt den Ort auf dem Host. Beispiel /host/mnt/user/apps (Gerät 0:90, Wurzel /) ↔ Host /mnt/tank (0:90, /) →
+    /mnt/tank/apps. «» = unbekannt (Host-Liste fehlt, Gerät nicht gefunden, unsicherer Pfad). Nur lesen.
+    Achtung (Review C): Ist dasselbe Gerät auf dem Host mehrfach eingehängt (Unraid /mnt/user und /mnt/rootshare, Bind-Mounts),
+    ist das Ergebnis ein gültiger Host-Pfad zum selben Ordner, nicht zwingend der, den der Nutzer eingebunden hat (kürzester gewinnt)."""
+    if not container_path:
+        return ""
+    cp = os.path.normpath(container_path)
+    own = own_mounts() if own is None else own
+    best = None
+    for m in own:
+        mp = os.path.normpath(m["mount"])
+        if (cp == mp or cp.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(os.path.normpath(best["mount"]))):
+            best = m
+    if best is None or os.path.normpath(best["mount"]) == "/":
+        return ""
+    rest = cp[len(os.path.normpath(best["mount"])):].lstrip("/")
+    hm, own_only = host if host is not None else host_mounts()
+    if own_only:
+        return ""
+    root = os.path.normpath(best["root"] or "/")
+    cands = []
+    for h in hm:
+        hr = os.path.normpath(h.get("root") or "/")
+        if h.get("dev") != best["dev"] or not (root == hr or hr == "/" or root.startswith(hr.rstrip("/") + "/")):
+            continue
+        cands.append((-len(hr), len(h.get("mount", "")), h.get("mount", ""), hr))
+    if not cands:
+        return ""
+    _l, _n, mount, hr = sorted(cands)[0]
+    sub = root[len(hr):].lstrip("/") if hr != "/" else root.lstrip("/")
+    return safe_host_path("/" + "/".join(x.strip("/") for x in (mount, sub, rest) if x.strip("/")))
+
+
+def shfs_root(mountinfo=None, host_mountinfo=None):
     """1.20.11 (Tester): Unraid /mnt/user an einem anderen Ort eingebunden (z. B. /mnt/user → /data statt /host/mnt/user)?
     Sucht Einhängepunkte mit Dateisystem «fuse.shfs» und Wurzel «/» (ganz /mnt/user, nicht nur eine einzelne Freigabe wie
     /mnt/user/Filme → /movies). Auch /mnt/user0 ist fuse.shfs (ohne Cache): Darum mit der Einhängeliste des Hosts die
@@ -119,7 +186,7 @@ def shfs_root(mountinfo="/proc/self/mountinfo", host_mountinfo=None):
     return min((m["mount"] for m in hits), key=lambda x: (len(x), x)) if hits else ""
 
 
-def files_root_fallback(env_value, default, mountinfo="/proc/self/mountinfo", host_mountinfo=None):
+def files_root_fallback(env_value, default, mountinfo=None, host_mountinfo=None):
     """(Wurzel, Log-Zeile oder «»): Nur ohne ausdrückliches FILES_ROOT und nur, wenn [default] kein Ordner ist."""
     if env_value or os.path.isdir(default):
         return default, ""
@@ -152,7 +219,7 @@ def share_dir(path):
         return hit[1]
     res = path
     if os.path.islink(path) and not os.path.isdir(path):
-        allowed = [os.path.realpath("/host/mnt")] + [os.path.realpath(r) for r in CACHE_ROOTS]
+        allowed = [os.path.realpath(HOST_MNT)] + [os.path.realpath(r) for r in CACHE_ROOTS]
         for c in _share_targets(path):
             # Review 1.20.9: auch das aufgelöste Ziel (Zwischenstücke als Symlink) muss unter /host/mnt oder CACHE_ROOTS bleiben
             real = os.path.realpath(c)
@@ -178,7 +245,7 @@ def _share_targets(path):
     if not t.startswith("/mnt/") or len(parts) < 4 or ".." in parts:
         return []
     rest = "/".join(parts[3:])
-    return [os.path.join("/host/mnt", parts[2], rest)] + [os.path.join(r, rest) for r in CACHE_ROOTS]
+    return [os.path.join(HOST_MNT, parts[2], rest)] + [os.path.join(r, rest) for r in CACHE_ROOTS]
 
 
 def share_pool_missing(path):
@@ -275,10 +342,11 @@ def share_location(name, root=None, mounts=None):
     return res
 
 
-def dataset_sizes(mounts=None, base="/host/mnt", timeout=2.0, budget=10.0):
+def dataset_sizes(mounts=None, base=None, timeout=2.0, budget=10.0):
     """1.20.13: belegter Platz je eigenem Dataset /mnt/<Pool>/<Freigabe> (ZFS) per os.statvfs, ohne Dateien zu zählen.
     Nur, wo der Pool im Container eingebunden ist UND der Freigaben-Ordner dort ein eigener Einhängepunkt ist (sonst gäbe statvfs
     die Werte des ganzen Pools). Wert = Daten des Datasets ohne Snapshots und Unter-Datasets. {Freigabe: Bytes}; leer = nichts messbar."""
+    base = base or HOST_MNT
     out, end = {}, time.monotonic() + budget
     for share, (pool, fstype) in sorted(_host_share_mounts(mounts).items())[:200]:
         if fstype != "zfs":
@@ -333,7 +401,7 @@ def dataset_sizes_cached(wait=0.0):
     return dict(hit[1]) if hit else {}
 
 
-def cache_roots(mountinfo="/proc/self/mountinfo"):
+def cache_roots(mountinfo=None):
     """1.20.11 (Review App 2.120.2): eine Anleitung für alle Pools («/mnt/<Pool> → /host/mnt/<Pool>, nur lesen»). Ohne gesetztes
     CACHE_ROOTS zählt darum jeder so eingebundene Pool auch für die Mover-Aufteilung: /host/mnt/cache plus jeder weitere Einhängepunkt
     /host/mnt/<Pool> (nie user, user0, diskN, disks, remotes, addons, rootshare). Mit CACHE_ROOTS gilt nur, was dort steht."""
@@ -352,7 +420,7 @@ def cache_roots(mountinfo="/proc/self/mountinfo"):
     return out
 
 
-def cache_root_not_mounted(root, mountinfo="/proc/self/mountinfo", mounts=None):
+def cache_root_not_mounted(root, mountinfo=None, mounts=None):
     """1.20.11 (Tester): Ist der Cache-Ordner [root] leer, weil gar kein Pool dahinter steckt? Regel (die robusteste, die nur lesend geht):
     - Ein Ordner mit Inhalt ist nie «nicht eingebunden» (es liegt ja etwas darauf).
     - Leer und kein eigener Einhängepunkt im Container (/proc/self/mountinfo) → nicht eingebunden (nur ein Ordner im Image).
@@ -509,9 +577,9 @@ class AppdataSizes:
 
     @staticmethod
     def _auto_root():
-        """1.20.11: Unraid-Standard <FILES_ROOT>/appdata zuerst (auch mit DISCOVER_ROOTS), dann die übrigen Wurzeln aus app_roots()."""
-        main = share_dir(os.path.join(FILES_ROOT, "appdata"))
-        return main if os.path.isdir(main) else app_root()
+        """1.20.11: Unraid-Standard <FILES_ROOT>/appdata zuerst (auch mit DISCOVER_ROOTS), dann die übrigen Wurzeln.
+        1.21: aus locate_apps() (main), gleiche Reihenfolge wie alle anderen Endpunkte."""
+        return app_root()
 
     def measure(self):
         r = CacheShares(roots=[self.root], ttl=0, budget=self.budget, pool_check=False).compute()
@@ -529,8 +597,10 @@ class AppdataSizes:
 
     def get(self, wait=0.0):
         """[wait]: so viele Sekunden auf eine frisch gestartete Messung warten (Tests, kleine Ordner)."""
+        loc = None
         if self.fixed_root is None:
-            root = self._auto_root()
+            loc = locate_apps()     # 1.21: einmal je Abfrage, für Ordner und Hinweise
+            root = loc["main"] or share_dir(os.path.join(FILES_ROOT, "appdata"))
             if root != self.root:
                 # Review 1.20.9: Freigabe umgestellt (exklusiv ↔ normal): alten Messwert eines anderen Ordners nicht weiter liefern
                 with self.lock:
@@ -538,12 +608,9 @@ class AppdataSizes:
                 self.root = root
         if not os.path.isdir(self.root):
             res = {"available": False, "root": self.root, "measuring": False, "at": 0, "containers": []}
-            # appdata-Standard immer prüfen (auch mit DISCOVER_ROOTS, wenn keine davon existiert), apps/docker wie die Dienste-Suche
-            pool = (share_pool_missing(os.path.join(FILES_ROOT, "appdata")) or app_roots_pool_missing([])) if self.fixed_root is None else ""
-            if pool:
-                res["pool_missing"] = pool   # exklusive Freigabe: /mnt/<pool> fehlt im Container (App nennt den Pfad)
-            elif self.fixed_root is None and not DISCOVER_ROOTS:
-                appdata_state_into(res)      # 1.20.13: Grund statt nur «nicht da» (ZFS-Dataset ohne Verweis, fehlender Pfad …)
+            if loc is not None:
+                # 1.21: Grund und fehlender Pool aus locate_apps(), wie /api/today und /api/discover (auch mit DISCOVER_ROOTS)
+                locate_into(res, loc)
             return res
         with self.lock:
             stale = self.result is None or time.monotonic() - self.result_m >= self.ttl
@@ -556,7 +623,10 @@ class AppdataSizes:
         with self.lock:
             res = dict(self.result) if self.result else {"available": True, "root": self.root, "at": 0, "containers": []}
             res["measuring"] = bool(self.thread and self.thread.is_alive())
-            return res
+        if loc is not None:
+            # 1.21: auch mit Fund dieselben Hinweise wie /api/today und /api/discover (DISCOVER_ROOTS ins Leere, appdata-Pool fehlt)
+            locate_into(res, loc)
+        return res
 
 
 # Ab 1.20.6 (Rückmeldung eines Testers: der Lauf alle 6 Stunden weckte die schlafenden Platten): Vorgabe einmal am Tag, und zwar
@@ -2898,7 +2968,7 @@ def _unescape_mount(s):
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
 
 
-def config_mount(path=None, mountinfo="/proc/self/mountinfo"):
+def config_mount(path=None, mountinfo=None):
     """
     Liegt CONFIG auf einem eigenen, bleibenden Mount (ab 1.13.0)? Sonst sind Token, Verlauf und Einstellungen nach dem
     nächsten Neuerstellen des Containers (Unraid: jedes Update, jede Änderung an der Vorlage) weg.
@@ -2910,7 +2980,7 @@ def config_mount(path=None, mountinfo="/proc/self/mountinfo"):
     """
     p = os.path.realpath(path or CONFIG)
     try:
-        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+        with open(mountinfo or SELF_MOUNTINFO, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return {"persistent": None, "mount": "", "fstype": "", "reason": "unknown"}
@@ -3601,6 +3671,41 @@ PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "securityfs", "cgro
 SKIP_MOUNTS = ("/proc", "/sys", "/dev", "/run", "/snap", "/var/lib/docker", "/var/lib/containerd", "/var/snap", "/boot/efi")
 
 
+PLATFORMS = ("unraid", "truenas", "synology", "linux", "unknown")
+
+
+def detect_platform():
+    """1.21: Auf welchem NAS läuft der Agent? unraid, truenas, synology, linux oder unknown. Quellen (nur lesen, 5 Min. gemerkt):
+    Kernel-Text (PROC_VERSION: «Unraid», «truenas»), /proc/sys/kernel/syno_hw_version, Einhängepunkte des Hosts (/mnt/user als
+    fuse.shfs, /mnt/.ix-apps, /volumeN), os-release des Hosts (ID). [Annahme] Kernel-Texte stimmen (Paket E prüft auf den VMs)."""
+    key = ("platform", PROC_VERSION, HOST_PROC, HOST_OS_RELEASE, HOST_FS)
+    hit = _SHARE_MEMO.get(key)
+    if hit and time.monotonic() - hit[0] < SHARE_MEMO_S:
+        return hit[1]
+    kernel = (read(PROC_VERSION, "") or "").lower()
+    try:
+        ms, own_only = host_mounts_cached()
+    except Exception:  # noqa: BLE001
+        ms, own_only = [], True
+    mounts = [] if own_only else [(m.get("mount", ""), m.get("fstype", "")) for m in ms]
+    rel = parse_os_release(read(HOST_OS_RELEASE, "") or "")
+    ids = f"{rel.get('ID', '')} {rel.get('ID_LIKE', '')} {rel.get('NAME', '')}".lower()
+    syno = any(os.path.isfile(os.path.join(d, "sys/kernel/syno_hw_version"))
+               for d in (HOST_PROC, os.path.dirname(PROC_VERSION)) if d)
+    if "unraid" in kernel or ("/mnt/user", "fuse.shfs") in mounts or "unraid" in ids:
+        res = "unraid"
+    elif "truenas" in kernel or any(m.startswith("/mnt/.ix-apps") for m, _t in mounts) or "truenas" in ids:
+        res = "truenas"
+    elif syno or "synology" in ids or any(re.fullmatch(r"/volume\d{1,3}", m) for m, _t in mounts):
+        res = "synology"
+    elif rel or os.path.isdir(HOST_FS):
+        res = "linux"
+    else:
+        res = "unknown"
+    _SHARE_MEMO[key] = (time.monotonic(), res)
+    return res
+
+
 def parse_os_release(text):
     """/etc/os-release: KEY=Wert (mit oder ohne Anführungszeichen) → dict. Kommentare und Fehlzeilen werden übersprungen."""
     out = {}
@@ -3735,6 +3840,20 @@ def host_info(proc_dir=None, sys_dir=None, os_release=None, now=None):
 def _unoctal(s):
     """Leerzeichen und Sonderzeichen in Einhängepunkten (\\040 usw.) zurückwandeln."""
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+HOST_MOUNTS_MEMO_S = 45.0
+
+
+def host_mounts_cached():
+    """1.21 (Review C): host_mounts() kurz gemerkt (/api/layout und detect_platform fragen oft; Tests leeren _SHARE_MEMO)."""
+    key = ("host_mounts", HOST_PROC)
+    hit = _SHARE_MEMO.get(key)
+    if hit and time.monotonic() - hit[0] < HOST_MOUNTS_MEMO_S:
+        return hit[1]
+    res = host_mounts()
+    _SHARE_MEMO[key] = (time.monotonic(), res)
+    return res
 
 
 def host_mounts(proc_dir=None):
@@ -5015,8 +5134,8 @@ class Today:
         self._sab_dir = ""      # 1.20.11: Name des gefundenen SABnzbd-Ordners (nur der Ordnername, nie ein Pfad)
 
     def _sab_bases(self):
-        # ab 1.20.2: auch Synology («docker») und TrueNAS («apps»), wie die Dienste-Suche (Discover.roots)
-        return [share_dir(f"{self.root}/{b}") for b in ("appdata", "apps", "docker")] + [r for r in DISCOVER_ROOTS if os.path.isabs(r)]
+        # ab 1.20.2: auch Synology und TrueNAS, wie die Dienste-Suche; 1.21: dieselben Ordner wie alle Endpunkte (locate_apps)
+        return [r for r in locate_apps(self.root, fresh=True)["roots"] if os.path.isabs(r)]
 
     def sab_db(self):
         # Pfad suchen (binhex, linuxserver und Co. legen ihn verschieden ab) und eine Stunde merken.
@@ -5200,9 +5319,11 @@ class Today:
             return "unreadable"
 
     def _appdata_loc(self):
-        """1.20.13: wo appdata für den Agenten liegt (share_location, 5 Minuten gemerkt)."""
+        """1.20.13: wo appdata für den Agenten liegt. 1.21: aus locate_apps() (appdata, apps, docker, Pools, ix-apps), damit
+        /api/today dasselbe sagt wie /api/appdata und /api/discover. {state, path, pool}"""
         try:
-            return share_location("appdata", self.root)
+            loc = locate_apps(self.root)
+            return {"state": loc["state"], "path": loc["main"], "pool": loc["pool"]}
         except Exception:  # noqa: BLE001
             return {"state": "ok", "path": "", "pool": ""}
 
@@ -5391,15 +5512,17 @@ class Today:
         # ab 1.20.5 wie die App: «Neues Gerät im Heimnetz» und gelesene Unraid-Meldungen sind Hinweise, keine Warnungen
         warnings = grades.count("warning")
         states = self.source_states()
+        loc = self._appdata_loc()
         return {"hours": hours, "items": items[:300], "sources": self.sources(states),
                 # ab 1.20.5: Grund je Quelle (True oder Text), siehe source_states
                 "source_reasons": states,
                 # ab 1.20.11: Zusatz zum Grund, nur der Ordnername des gefundenen SABnzbd (bei «no_history»), sonst «»
                 "source_details": {"downloads": self._sab_dir if states.get("downloads") == "no_history" else ""},
                 # ab 1.20.9: appdata ist eine exklusive Freigabe, ihr Pool fehlt im Container → Name des Pools, sonst «»
-                "appdata_pool_missing": share_pool_missing(os.path.join(self.root, "appdata")) or self._appdata_loc()["pool"],
-                # ab 1.20.13: Zustand von appdata für den Agenten (ok, pool_missing, missing, not_dir, link_outside)
-                "appdata_state": self._appdata_loc()["state"],
+                # 1.21: aus locate_apps() (ein Aufruf für beide Felder)
+                "appdata_pool_missing": loc["pool"],
+                # ab 1.20.13: Zustand von appdata für den Agenten (ok, pool_missing, missing, not_dir, link_outside; 1.21: env_missing)
+                "appdata_state": loc["state"],
                 "summary": {"downloads": counts.get("completed", sum(1 for e in dl if e["level"] == "info")),
                             "failed": failed, "errors": errors, "warnings": warnings,
                             "unread": sum(1 for e in items if e.get("unread")),
@@ -5412,7 +5535,7 @@ class Today:
 # ---------------------------------------------------------------- Ab 1.15.0: Neustarts, Plattentemperaturen, Netz, SMART,
 # Backups, RAID, Log-Auszüge. Alles nur lesen; was Geräte oder Logs braucht, ist freiwillig (Umgebungsvariable + Compose-Block).
 
-API_LEVEL = 17              # steigt mit jeder Agent-Version, die neue Endpunkte bringt; die App vergleicht mit ihrem Minimum
+API_LEVEL = 18              # steigt mit jeder Agent-Version, die neue Endpunkte bringt; die App vergleicht mit ihrem Minimum
 
 
 def _env_int(name, default, lo, hi):
@@ -5460,47 +5583,364 @@ TLS_STATE = {"enabled": False, "fingerprint": "", "source": "", "error": ""}
 DISCOVER_ROOTS = [x.strip() for x in os.environ.get("DISCOVER_ROOTS", "").split(",") if x.strip()]
 
 
-def app_roots():
-    """Gemeinsamer Baustein (ab 1.20.11) für Dienste-Suche und «appdata pro Container»: die appdata-Wurzeln im Container.
-    DISCOVER_ROOTS, sonst <FILES_ROOT>/appdata (Unraid), sonst <FILES_ROOT>/apps (TrueNAS) und <FILES_ROOT>/docker (Synology);
-    exklusive Unraid-Freigaben über share_dir (Ordner auf dem Pool). Nur Ordner, die es gibt."""
+# 1.21: Namen der App-Ordner (ohne Gross/Klein). Unter HOST_FS (Linux-Vorlage) zusätzlich stacks und compose, nie geraten darüber hinaus.
+APP_DIR_NAMES = ("appdata", "apps", "docker")
+APP_DIR_NAMES_FS = APP_DIR_NAMES + ("stacks", "compose")
+# Gründe ohne Fund, stärkster zuerst: pool_missing nennt die genaue Abhilfe, env_missing den Tippfehler in DISCOVER_ROOTS
+LOCATE_STRENGTH = ("pool_missing", "env_missing", "not_dir", "link_outside", "missing")
+LIST_MAX = 5000
+
+
+def find_child_ci(base, names):
+    """1.21: Einträge in [base], deren Name ohne Gross/Klein in [names] steht (auch Verweise ins Leere), genaue Schreibweise zuerst.
+    Die Ordnerliste wird 5 Minuten gemerkt (wie share_dir: /mnt/user ist ein FUSE); genaue Namen werden immer frisch geprüft,
+    damit ein eben angelegtes «appdata» sofort zählt. Nur lesen, höchstens LIST_MAX Einträge."""
+    want = {n.lower() for n in names}
+    exact = [n for n in names if os.path.lexists(os.path.join(base, n))]
+    hit = _SHARE_MEMO.get(("ls", base))
+    if hit and time.monotonic() - hit[0] < SHARE_MEMO_S:
+        listing = hit[1]
+    else:
+        listing = []
+        try:
+            with os.scandir(base) as it:
+                for i, e in enumerate(it):
+                    if i >= LIST_MAX:
+                        break
+                    if e.name.lower() in want:
+                        listing.append(e.name)
+        except OSError:
+            listing = []
+        listing.sort()
+        _SHARE_MEMO[("ls", base)] = (time.monotonic(), listing)
+    out = list(exact)
+    for n in listing:
+        if n not in out and os.path.lexists(os.path.join(base, n)):
+            out.append(n)
+    return out
+
+
+def _mounted_pools():
+    """1.21: Pools, die im Container unter HOST_MNT liegen (Ordner direkt darunter, ohne user, user0, diskN, disks …)."""
+    try:
+        names = sorted(os.listdir(HOST_MNT))[:200]
+    except OSError:
+        return []
+    return [n for n in names if n not in NOT_POOLS and not n.startswith(".") and not re.fullmatch(r"disk\d+", n)
+            and POOL_NAME_RE.fullmatch(n) and os.path.isdir(os.path.join(HOST_MNT, n))]
+
+
+def _under(path, base):
+    real, b = os.path.realpath(path), os.path.realpath(base)
+    return real == b or real.startswith(b.rstrip(os.sep) + os.sep)
+
+
+LOCATE_MEMO_S = 45.0       # 1.21 (Review B): Ergebnis kurz merken, /api/discover und /api/today fragen mehrmals je Abfrage
+
+
+def _path_in(path, base):
+    """1.21: [path] ist [base] oder liegt darunter (nur Text, ohne Dateisystem: Einhängepunkte aus mountinfo)."""
+    path, base = os.path.normpath(path), os.path.normpath(base)
+    return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _container_pools(hm):
+    """1.21 (Review B): Pools des Hosts, die der Container sieht, auch unter anderem Namen (TrueNAS: /mnt/tank → /host/mnt/user).
+    Abgleich Gerät und Wurzel der eigenen Einhängepunkte mit den Einhängepunkten /mnt/<Pool> des Hosts; dazu die
+    Ordner direkt unter HOST_MNT. Nur Namen aus [A-Za-z0-9._-]."""
+    out = set(_mounted_pools())
+    ms, own_only = hm
+    if own_only:
+        return out
+    # Nach-Review B: nur Einhängepunkte, wo der Agent sucht (/mnt/nvme versehentlich nach /host/nvme zählt nicht als sichtbar)
+    where = [x for x in [HOST_MNT, FILES_ROOT, HOST_FS] + list(CACHE_ROOTS) if x]
+    seen = {(m["dev"], m["root"]) for m in own_mounts() if any(_path_in(m["mount"], x) for x in where)}
+    for m in ms:
+        parts = m.get("mount", "").split("/")
+        if len(parts) == 3 and parts[1] == "mnt" and (m.get("dev"), m.get("root")) in seen and POOL_NAME_RE.fullmatch(parts[2]):
+            out.add(parts[2])
+    return out
+
+
+def _host_volume_missing(hm):
+    """1.21 (Review B): Synology-Volume des Hosts (/volumeN), das der Container gar nicht sieht (Gerät und Wurzel nicht unter den
+    eigenen Einhängepunkten) → Name «volumeN» für den Hinweis, sonst «». Synology hängt Freigaben nicht einzeln ein: welches
+    Volume den Ordner docker hat, ist nicht bekannt, darum nur ein Hinweis, nie «pool_missing»."""
+    ms, own_only = hm
+    if own_only:
+        return ""
+    seen = {(m["dev"], m["root"]) for m in own_mounts()}
+    for m in ms:
+        if re.fullmatch(r"/volume\d{1,3}", m.get("mount", "")) and (m.get("dev"), m.get("root")) not in seen:
+            return m["mount"][1:]
+    return ""
+
+
+def _search_std(root, hm_get):
+    """1.21: Standardsuche (Schritte 2–4 von locate_apps): {roots, main_appdata, appdata_pool, reasons}."""
+    roots, seen, reasons = [], set(), []
+    out = {"roots": roots, "main_appdata": "", "appdata_pool": "", "reasons": reasons, "via": {}}
+
+    def add(path, how, is_appdata=False):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if (st.st_dev, st.st_ino) in seen:
+            return
+        seen.add((st.st_dev, st.st_ino))
+        roots.append(path)
+        out["via"][path] = how
+        if is_appdata and not out["main_appdata"]:
+            out["main_appdata"] = path
+
+    # 2. <root>, dazu HOST_FS (Linux-Vorlage; ist <root> selbst HOST_FS, gelten dort auch stacks und compose)
+    fs_is_root = bool(HOST_FS) and os.path.realpath(HOST_FS) == os.path.realpath(root)
+    bases = [(root, APP_DIR_NAMES_FS if fs_is_root else APP_DIR_NAMES, "fs" if fs_is_root else "files")]
+    if HOST_FS and not fs_is_root and os.path.isdir(HOST_FS):
+        bases.append((HOST_FS, APP_DIR_NAMES_FS, "fs"))
+    # Review B: ein Verweis darf nur auf Ordner zeigen, die der Agent ohnehin liest (nie /config oder andere Container-Pfade)
+    allowed = [HOST_MNT, root] + ([HOST_FS] if HOST_FS else []) + list(CACHE_ROOTS)
+    found_names = set()
+    for base, names, how in bases:
+        hits = find_child_ci(base, names)
+        for n in hits:
+            is_appdata = how == "files" and n.lower() == "appdata"
+            target = share_dir(os.path.join(base, n))
+            if os.path.isdir(target):
+                if any(_under(target, x) for x in allowed):
+                    add(target, how, is_appdata)
+                    found_names.add(n.lower())
+                else:
+                    reasons.append(("link_outside", ""))
+                continue
+            loc = share_location(n, base, hm_get())
+            if loc["state"] != "ok":
+                reasons.append((loc["state"], loc["pool"]))
+                if loc["state"] == "pool_missing" and is_appdata:
+                    out["appdata_pool"] = out["appdata_pool"] or loc["pool"]
+        if how == "files" and "appdata" not in found_names:
+            # gar nicht da: eigenes Dataset /mnt/<Pool>/<Name> auf dem Host (ohne Verweis, ZFS) nennt den Pool (wie share_location)
+            have = {n.lower() for n in hits}
+            for share, (pool, _t) in sorted(_host_share_mounts(hm_get()).items()):
+                low = share.lower()
+                if low in names and low not in have:
+                    reasons.append(("pool_missing", pool))
+                    if low == "appdata":
+                        out["appdata_pool"] = out["appdata_pool"] or pool
+    # 3. weitere eingebundene Pools
+    froot = os.path.realpath(root)
+    for pool in _mounted_pools():
+        pdir = os.path.join(HOST_MNT, pool)
+        if os.path.realpath(pdir) == froot:
+            continue
+        for n in find_child_ci(pdir, APP_DIR_NAMES):
+            if n.lower() in found_names:
+                continue
+            p = os.path.join(pdir, n)
+            if os.path.isdir(p) and _under(p, HOST_MNT):
+                add(p, "pool")
+    # 4. TrueNAS-Katalog-Apps
+    if os.path.isdir(HOST_IX_APPS) and not os.path.islink(HOST_IX_APPS):
+        add(HOST_IX_APPS, "ix-apps")
+    return out
+
+
+def _strongest(reasons):
+    for s in LOCATE_STRENGTH:
+        hit = [p for st, p in reasons if st == s]
+        if hit:
+            return s, (hit[0] if s == "pool_missing" else "")
+    return "missing", ""
+
+
+def locate_apps(root=None, mounts=None, fresh=False):
+    """1.21 «Gleich für alle»: DER Baustein für die App-Ordner (appdata, apps, docker) auf allen NAS-Typen. Ersetzt die eigenen
+    Suchen von /api/today, /api/appdata, /api/discover und der SABnzbd-Suche (alle sagen damit dasselbe). Reihenfolge:
+      1. DISCOVER_ROOTS: gesetzt, ERSETZT es die Suche wie bis 1.20.13 (README «Wo gesucht wird»); die Standardsuche läuft dann
+         nur noch für Zustand und Hinweis (env_missing, fehlender Pool) und für «appdata pro Container» (<FILES_ROOT>/appdata
+         geht dort vor, wie ab 1.20.11 dokumentiert), nie für Funde der Dienste-Suche
+      2. <root>/{appdata,apps,docker} ohne Gross/Klein (Unraid, TrueNAS, Synology), über share_dir (exklusive Unraid-Freigaben),
+         Verweise nur auf Ordner unter HOST_MNT, <root>, HOST_FS oder CACHE_ROOTS; dazu <HOST_FS>/{…,stacks,compose} (Linux)
+      3. <HOST_MNT>/<Pool>/{appdata,apps,docker} für eingebundene weitere Pools (TrueNAS «fast»); Namen, die es schon unter <root>
+         gibt, nicht nochmals (Unraid: /mnt/cache/appdata ist nur ein Teil von /mnt/user/appdata)
+      4. HOST_IX_APPS (TrueNAS-Katalog-Apps, nur lesend eingebunden)
+    Alle gefundenen Ordner zählen (gleicher Ordner nur einmal). Antwort {roots, main, state, pool, host, via, hint, env_missing}:
+    - state: ok; env_missing, wenn ein Eintrag in DISCOVER_ROOTS kein Ordner ist; ohne Fund der stärkste Grund:
+      pool_missing, env_missing, not_dir, link_outside, missing
+    - pool: fehlender Pool (nur [A-Za-z0-9._-], nie ein Pool, den der Container sieht, auch nicht unter anderem Namen). Ohne
+      DISCOVER_ROOTS auch bei «ok», wenn appdata selbst auf dem fehlenden Pool liegt (wie bis 1.20.13); mit einem gültigen
+      DISCOVER_ROOTS-Eintrag nie (der Nutzer hat den Ausweg schon genommen)
+    - main: Ordner für «appdata pro Container»; «» ohne Fund. via: Herkunft von main (env, files, fs, pool, ix-apps)
+    - host: Host-Pfad von main aus den Einhängelisten (host_path_of, «» = unbekannt)
+    - hint: «ix-apps», «DISCOVER_ROOTS» (auch: Linux ohne Fund), «volumeN» oder «»
+    Nur lesen, keine neuen Pfade ausser HOST_IX_APPS. Ergebnis LOCATE_MEMO_S gemerkt (Tests leeren _SHARE_MEMO); [fresh] sucht
+    neu (SABnzbd-Suche: läuft ohnehin höchstens alle 5 Minuten und soll dann den aktuellen Stand sehen)."""
+    root = FILES_ROOT if root is None else root
+    key = ("locate", root, tuple(DISCOVER_ROOTS), FILES_ROOT, HOST_MNT, HOST_FS, HOST_IX_APPS, HOST_PROC, SELF_MOUNTINFO,
+           tuple(CACHE_ROOTS))
+    if mounts is None and not fresh:
+        hit = _SHARE_MEMO.get(key)
+        if hit and time.monotonic() - hit[0] < LOCATE_MEMO_S:
+            return json.loads(json.dumps(hit[1]))
+    hm = []         # Einhängeliste des Hosts: nur lesen, wenn sie gebraucht wird, und dann nur einmal
+
+    def hm_get():
+        if not hm:
+            hm.append(mounts if mounts is not None else host_mounts())
+        return hm[0]
+
+    std = _search_std(root, hm_get)
+    env_missing = [r for r in DISCOVER_ROOTS if not os.path.isdir(r)]
     if DISCOVER_ROOTS:
-        return [r for r in DISCOVER_ROOTS if os.path.isdir(r)]
-    main = share_dir(os.path.join(FILES_ROOT, "appdata"))
-    if os.path.isdir(main):
-        return [main]
-    return [p for p in (share_dir(os.path.join(FILES_ROOT, "apps")), share_dir(os.path.join(FILES_ROOT, "docker"))) if os.path.isdir(p)]
+        roots = []
+        for r in DISCOVER_ROOTS:
+            if os.path.isdir(r) and r not in roots:
+                roots.append(r)
+        main = std["main_appdata"] or (roots[0] if roots else "")
+        via = "files" if std["main_appdata"] else ("env" if roots else "")
+    else:
+        roots = std["roots"]
+        main = std["main_appdata"] or (roots[0] if roots else "")
+        via = std["via"].get(main, "")
+    # Regel 3: ein Pool, den der Container sieht (auch unter anderem Namen), ist nie «fehlend»
+    da = _container_pools(hm_get()) if (std["appdata_pool"] or any(s == "pool_missing" for s, _p in std["reasons"])) else set()
+    ok_pool = lambda p: bool(p) and p not in da and POOL_NAME_RE.fullmatch(p)   # noqa: E731
+    reasons = [(s, p) if s != "pool_missing" or ok_pool(p) else ("missing", "") for s, p in std["reasons"]]
+    appdata_pool = std["appdata_pool"] if ok_pool(std["appdata_pool"]) else ""
+    hint = ""
+    if roots:
+        state = "env_missing" if env_missing else "ok"
+        pool = "" if DISCOVER_ROOTS else appdata_pool      # Review B: mit gültigem DISCOVER_ROOTS nie ein Pool
+    else:
+        if appdata_pool:
+            reasons.append(("pool_missing", appdata_pool))
+        if env_missing:
+            reasons.append(("env_missing", ""))
+        state, pool = _strongest(reasons) if (reasons or not DISCOVER_ROOTS) else ("env_missing", "")
+        if appdata_pool and state == "pool_missing":
+            pool = appdata_pool
+    if state == "env_missing":
+        hint = "DISCOVER_ROOTS"
+    elif state == "missing":
+        if _host_has_ix_apps(hm_get()):
+            hint = "ix-apps"
+        else:
+            hint = _host_volume_missing(hm_get())
+        if not hint and detect_platform() == "linux":
+            hint = "DISCOVER_ROOTS"     # 1.21 C (Review B Punkt 7): unter Linux raten wir nicht, der Weg ist /host/fs oder die Variable
+    host = host_path_of(main, host=hm_get()) if main else ""
+    res = {"roots": roots, "main": main, "state": state, "pool": pool, "host": host, "via": via, "hint": hint,
+           "env_missing": env_missing}
+    if mounts is None:
+        _SHARE_MEMO[key] = (time.monotonic(), json.loads(json.dumps(res)))
+    return res
 
 
-def app_root():
-    """Erste appdata-Wurzel aus app_roots(); gibt es keine, <FILES_ROOT>/appdata (über share_dir), wie bis 1.20.10."""
-    return (app_roots() or [share_dir(os.path.join(FILES_ROOT, "appdata"))])[0]
+def _host_has_ix_apps(mounts):
+    """1.21: Hat der Host TrueNAS-Katalog-Apps (/mnt/.ix-apps eingehängt)? Nur aus der Einhängeliste des Hosts."""
+    ms, own = mounts
+    return not own and any(m.get("mount", "").startswith("/mnt/.ix-apps") for m in ms)
 
 
-def appdata_state_into(res, root=None):
-    """1.20.13: Ergebnis von share_location("appdata") in eine Antwort schreiben: «pool_missing» (Pool-Name) oder
-    «appdata_state» (missing, not_dir, link_outside). Bei «ok» nichts (ältere Apps lesen die Felder nicht)."""
-    loc = share_location("appdata", root)
-    if loc["state"] == "pool_missing" and loc["pool"]:
+LAYOUT_ENV = {"files": "FILES_ROOT", "apps": "DISCOVER_ROOTS", "pools": "", "docker": "DOCKER_DIR", "notify": "NOTIFY_DIR",
+              "syslog": "LOG_DIR", "hostname": "HOST_HOSTNAME_FILE", "config": "", "sys": "HOST_SYS", "proc": "HOST_PROC"}
+# Vorschlag, wohin der Ordner im Container gehört (nur feste Vorlagen-Pfade, nie geraten)
+LAYOUT_TARGET = {"files": {"unraid": "/host/mnt/user", "truenas": "/host/mnt/user", "synology": "/host/mnt/user", "linux": "/host/fs"},
+                 "apps": {"truenas": "/host/ix-apps", "linux": "/host/fs"}}
+
+
+LAYOUT_NOT_PROBLEM = ("ok", "unknown", "off")    # «off» = freiwillig und nicht eingeschaltet
+
+
+def _check(cid, state, container="", host="", pool="", **extra):
+    c = {"id": cid, "state": state, "env": LAYOUT_ENV.get(cid, ""), "container": safe_host_path(container),
+         "host": safe_host_path(host), "pool": pool if POOL_NAME_RE.fullmatch(pool or "") else ""}
+    c.update(extra)
+    return c
+
+
+def layout(docker_dir=None, notify_dir=None, log_dir=None):
+    """1.21 C: DIE Prüfliste «was der Agent sieht und was fehlt» (/api/layout, nur mit Token). Zustände: ok, missing (und
+    Gründe wie pool_missing, env_missing, dir, invalid, not_persistent), off (freiwillig, nicht eingeschaltet; zählt nicht in
+    «problems»), unknown. Checks in fester Reihenfolge:
+    files, apps, pools, docker, notify (nur Unraid), syslog, hostname, config, sys, proc. Felder je Check: id, state, env (Variable,
+    die den Pfad ändert), container (Pfad im Container), host (Host-Pfad aus den Einhängelisten, «» = unbekannt), pool. Die
+    bisherigen Felder (appdata_state, pool_missing …) kommen aus denselben Bausteinen (locate_apps). Keine Freigaben-Liste, keine
+    Schlüssel, keine Dateinamen; Host-Pfade nur geprüft (safe_host_path), Pool-Namen nur [A-Za-z0-9._-]."""
+    plat = detect_platform()
+    own = own_mounts()
+    try:
+        hm = host_mounts_cached()
+    except Exception:  # noqa: BLE001
+        hm = ([], True)
+    checks = []
+    ok_files = os.path.isdir(FILES_ROOT)
+    checks.append(_check("files", "ok" if ok_files else "missing", FILES_ROOT,
+                         host_path_of(FILES_ROOT, own, hm) if ok_files else "",
+                         target=LAYOUT_TARGET["files"].get(plat, "")))
+    loc = locate_apps()
+    checks.append(_check("apps", loc["state"], loc["main"], loc["host"], loc["pool"], hint=loc["hint"],
+                         count=len(loc["roots"]), target=LAYOUT_TARGET["apps"].get(plat, "") if loc["state"] != "ok" else ""))
+    if plat in ("unraid", "truenas"):
+        pools = host_pools(hm)
+        if pools is None:
+            checks.append(_check("pools", "unknown"))
+        else:
+            seen = _container_pools(hm)
+            missing = [p for p in pools if p not in seen][:20]
+            checks.append(_check("pools", "missing" if missing else "ok", missing=missing))
+    # Review C: freiwillige Einbindungen (in allen Vorlagen optional) sind «off» und zählen nicht als Problem; «missing» nur,
+    # wenn der Nutzer sie ausdrücklich eingeschaltet hat (DOCKER_DIR gesetzt bzw. NZBLAB_LOGS=1)
+    ddir = docker_dir or os.environ.get("DOCKER_DIR", "/host/docker/containers")
+    dok = os.path.isdir(ddir)
+    checks.append(_check("docker", "ok" if dok else ("missing" if os.environ.get("DOCKER_DIR") else "off"), ddir,
+                         host_path_of(ddir, own, hm) if dok else ""))
+    if plat == "unraid":
+        nd = notify_dir or NOTIFY_DIR
+        checks.append(_check("notify", "ok" if os.path.isdir(nd) else "missing", nd))
+    ld = log_dir or LOG_DIR
+    checks.append(_check("syslog", ("ok" if os.path.isdir(ld) else "missing") if LOGS_ON else "off", ld))
+    hs = hostname_state()
+    checks.append(_check("hostname", "ok" if hs is True else ("off" if hs == "missing" else hs), HOST_HOSTNAME_FILE))
+    checks.append(_check("config", "ok" if CONFIG_STATE.get("persistent") is not False else "not_persistent", CONFIG))
+    # Review C: auch ein eigener Pfad (HOST_SYS/HOST_PROC gesetzt) zählt; «/sys» bzw. «/proc» = nur die Sicht des Containers
+    sys_ok = HOST_SYS != "/sys" and os.path.isdir(os.path.join(HOST_SYS, "class"))
+    proc_ok = HOST_PROC != "/proc" and os.path.exists(os.path.join(HOST_PROC, "stat"))
+    checks.append(_check("sys", "ok" if sys_ok else "missing", HOST_SYS if HOST_SYS != "/sys" else "/host/sys"))
+    checks.append(_check("proc", "ok" if proc_ok else "missing", HOST_PROC if HOST_PROC != "/proc" else "/host/proc"))
+    return {"platform": plat, "api_level": API_LEVEL, "checks": checks,
+            "problems": sum(1 for c in checks if c["state"] not in LAYOUT_NOT_PROBLEM)}
+
+
+def locate_into(res, loc):
+    """1.21: Ergebnis von locate_apps() in eine Antwort schreiben, gleich für /api/appdata und /api/discover: «pool_missing»
+    (Pool-Name) und «appdata_state» (bei allem ausser ok). Bei «ok» ohne fehlenden Pool nichts (ältere Apps lesen die Felder nicht)."""
+    if loc["pool"]:
         res["pool_missing"] = loc["pool"]
-    elif loc["state"] != "ok":
+    if loc["state"] != "ok":
         res["appdata_state"] = loc["state"]
     return res
 
 
-def app_roots_pool_missing(roots):
-    """Pool-Name, wenn appdata eine exklusive Freigabe mit fehlendem Pool ist; apps/docker nur, wenn [roots] leer ist (sonst gibt es ja
-    eine Wurzel). Mit DISCOVER_ROOTS nie (feste Pfade, kein Symlink von Unraid). «» = nichts fehlt."""
-    if DISCOVER_ROOTS:
-        return ""
-    pool = share_pool_missing(os.path.join(FILES_ROOT, "appdata"))
-    if pool or roots:
-        return pool
-    for b in ("apps", "docker"):
-        pool = share_pool_missing(os.path.join(FILES_ROOT, b))
-        if pool:
-            return pool
-    return ""
+def app_roots():
+    """Ab 1.20.11 Dienste-Suche und «appdata pro Container»; ab 1.21 nur noch eine Hülle um locate_apps() (alle Funde)."""
+    return locate_apps()["roots"]
+
+
+def app_root():
+    """Ordner für «appdata pro Container» (locate_apps main); ohne Fund <FILES_ROOT>/appdata (über share_dir), wie bis 1.20.10."""
+    return locate_apps()["main"] or share_dir(os.path.join(FILES_ROOT, "appdata"))
+
+
+def appdata_state_into(res, root=None):
+    """1.20.13, ab 1.21 Hülle um locate_apps(): Zustand und fehlenden Pool in eine Antwort schreiben."""
+    return locate_into(res, locate_apps(root))
+
+
+def app_roots_pool_missing(roots=None):
+    """Ab 1.21 Hülle um locate_apps(): fehlender Pool (auch bei Fund, wenn appdata selbst auf dem fehlenden Pool liegt), sonst «»."""
+    return locate_apps()["pool"]
 SAMPLER_STATE = {"last": time.time()}   # letzte fertige Messung (Gesundheitsprüfung: hängt die Messschleife?)
 
 
@@ -6586,6 +7026,7 @@ def agent_features(smart=None, backups=None, log_dir=None):
     feats.extend(["token_rotate", "keys_window"])   # ab 1.20.0
     if TLS_STATE["enabled"]:                 # ab 1.20.1: nur wenn HTTPS wirklich läuft (sonst wartet die App vergeblich auf Schlüssel)
         feats.extend(["tls", "tls_bind"])
+    feats.append("layout")                   # ab 1.21: /api/layout (API-Stufe 18)
     feats.append("discover")                 # ab 1.16.0: /api/discover; «discover_keys» = liefert auch API-Keys
     if DISCOVER_KEYS:
         feats.append("discover_keys")
@@ -7036,11 +7477,8 @@ class Discover:
     def _pool(self, res, roots):
         """1.20.11: appdata (bzw. apps/docker) ist eine exklusive Freigabe, deren Pool im Container fehlt → «pool_missing»: Name des
         Pools (die App nennt /mnt/<pool> → /host/mnt/<pool>). Sonst fehlt das Feld (ältere Apps lesen es nicht)."""
-        pool = app_roots_pool_missing(roots) if self.explicit is None else ""
-        if pool:
-            res["pool_missing"] = pool
-        elif self.explicit is None and not roots and not DISCOVER_ROOTS:
-            appdata_state_into(res)      # 1.20.13: auch ohne Verweis (ZFS-Dataset) den Pool bzw. den Grund nennen
+        if self.explicit is None:
+            locate_into(res, locate_apps())     # 1.21: derselbe Baustein wie /api/today und /api/appdata
         return res
 
     def _scan(self, roots, with_keys):
@@ -7775,6 +8213,8 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
                                         # ab 1.15.0: Stand der Schnittstelle für die App (vergleicht mit ihrem Minimum; der Agent
                                         # aktualisiert sich nie selbst), was eingeschaltet ist, letzter Neustart
                                         "api_level": API_LEVEL, "features": agent_features(smart, backups, log_dir),
+                                        # ab 1.21: Plattform, selbst erkannt (unraid, truenas, synology, linux, unknown)
+                                        "platform": detect_platform(),
                                         # ab 1.20.0: HTTPS, Fingerabdruck, Klartext an/aus, Schlüssel-Fenster
                                         "tls": TLS_STATE["enabled"], "fingerprint": TLS_STATE["fingerprint"], "http": HTTP_ON,
                                         "tls_failed": bool(TLS_STATE["error"] and not TLS_STATE["enabled"]),   # ab 1.20.1
@@ -7802,6 +8242,14 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
                 return self.reply(200, price_summary())
             if u.path == "/api/today":
                 return self.reply(200, (today or Today(store)).collect(max(1, min(int(q.get("hours", "24")), 24 * 7))))
+            if u.path == "/api/layout":
+                # 1.21 C: die eine Prüfliste «was der Agent sieht und was fehlt» (nur mit Token, wie alle Endpunkte hier)
+                try:
+                    t = today or None
+                    return self.reply(200, layout(docker_dir=t.docker_dir if t else None, notify_dir=t.notify_dir if t else None,
+                                                  log_dir=t.log_dir if t else log_dir))
+                except Exception as e:  # noqa: BLE001
+                    return self.reply(500, log_internal_error(u.path, e))
             if u.path == "/api/history":
                 # bis 48 Std.: volle Auflösung; bis 8 Tage Mittelwerte je 10 Minuten (gleiche Felder, ab 1.20.2); darüber Stundenwerte
                 if hours <= 48 and q.get("res") != "hour":
@@ -8066,7 +8514,10 @@ def main():
     watcher = Watcher(store, alerter("heat", "err", critical=True), array)
     stop = threading.Event()
     threading.Thread(target=run_sampler, args=(store, sampler, watcher, stop), daemon=True).start()
-    index = FileIndex(f"{CONFIG}/files.db")
+    global FILES_EXCLUDE
+    if not FILES_EXCLUDE_FROM_ENV:          # 1.21: Standard je Plattform (Synology docker/@…, TrueNAS ix-apps …), Variable gewinnt
+        FILES_EXCLUDE = files_exclude_default(detect_platform())
+    index = FileIndex(f"{CONFIG}/files.db", exclude=FILES_EXCLUDE)
     threading.Thread(target=run_indexer, args=(index, stop), daemon=True).start()
     lan = LanScan(f"{CONFIG}/devices.db", alerter("lan", "warn"))
     threading.Thread(target=run_prices, args=(stop, alerter("prices", "info")), daemon=True).start()

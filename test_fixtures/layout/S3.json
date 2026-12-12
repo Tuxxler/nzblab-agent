@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "missing"
+    },
+    "discover": {
+      "pool": "",
+      "state": "missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "missing"
+    }
+  },
+  "hinweis": "volume2",
+  "id": "S3",
+  "platform": "synology",
+  "titel": "Synology, docker auf volume2, nicht eingebunden"
+}

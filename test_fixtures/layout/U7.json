@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "missing"
+    },
+    "discover": {
+      "pool": "",
+      "state": "missing"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "missing"
+    }
+  },
+  "hinweis": "",
+  "id": "U7",
+  "platform": "unraid",
+  "titel": "Unraid, nur /mnt/user/Filme eingebunden"
+}

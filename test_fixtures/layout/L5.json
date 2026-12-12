@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "ok"
+    },
+    "discover": {
+      "pool": "",
+      "state": "ok"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "ok"
+    }
+  },
+  "hinweis": "",
+  "id": "L5",
+  "platform": "linux",
+  "titel": "Debian wie die Vorlage: FILES_ROOT=/host/fs, /opt/stacks unter /host/fs/stacks, ohne DISCOVER_ROOTS"
+}
