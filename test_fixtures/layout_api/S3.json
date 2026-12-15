@@ -1,0 +1,83 @@
+{
+  "erwartet": {
+    "pool": "",
+    "state": "missing"
+  },
+  "id": "S3",
+  "layout": {
+    "api_level": 19,
+    "checks": [
+      {
+        "container": "/host/mnt/user",
+        "env": "FILES_ROOT",
+        "host": "/volume1",
+        "id": "files",
+        "pool": "",
+        "state": "ok",
+        "target": "/host/mnt/user"
+      },
+      {
+        "container": "",
+        "count": 0,
+        "env": "DISCOVER_ROOTS",
+        "hint": "volume2",
+        "host": "",
+        "id": "apps",
+        "pool": "",
+        "state": "missing",
+        "target": ""
+      },
+      {
+        "container": "/host/docker/containers",
+        "env": "DOCKER_DIR",
+        "host": "",
+        "id": "docker",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/host/log",
+        "env": "LOG_DIR",
+        "host": "",
+        "id": "syslog",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/host/etc/hostname",
+        "env": "HOST_HOSTNAME_FILE",
+        "host": "",
+        "id": "hostname",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/config",
+        "env": "",
+        "host": "",
+        "id": "config",
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/sys",
+        "env": "HOST_SYS",
+        "host": "",
+        "id": "sys",
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/proc",
+        "env": "HOST_PROC",
+        "host": "",
+        "id": "proc",
+        "pool": "",
+        "state": "ok"
+      }
+    ],
+    "platform": "synology",
+    "problems": 1
+  },
+  "titel": "Synology, docker auf volume2, nicht eingebunden"
+}

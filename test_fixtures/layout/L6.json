@@ -1,0 +1,23 @@
+{
+  "erwartet": {
+    "appdata": {
+      "pool": "",
+      "state": "ok"
+    },
+    "discover": {
+      "pool": "",
+      "state": "ok"
+    },
+    "files": {
+      "pools_missing": {}
+    },
+    "today": {
+      "pool": "",
+      "state": "ok"
+    }
+  },
+  "hinweis": "",
+  "id": "L6",
+  "platform": "linux",
+  "titel": "Debian wie die Vorlage: /srv nach /host/fs/data, appdata unter /srv/appdata, ohne DISCOVER_ROOTS"
+}

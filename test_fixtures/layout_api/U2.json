@@ -1,0 +1,100 @@
+{
+  "erwartet": {
+    "pool": "",
+    "state": "ok"
+  },
+  "id": "U2",
+  "layout": {
+    "api_level": 19,
+    "checks": [
+      {
+        "container": "/host/mnt/user",
+        "env": "FILES_ROOT",
+        "host": "/mnt/user",
+        "id": "files",
+        "pool": "",
+        "state": "ok",
+        "target": "/host/mnt/user"
+      },
+      {
+        "container": "/host/mnt/nvme/appdata",
+        "count": 1,
+        "env": "DISCOVER_ROOTS",
+        "hint": "",
+        "host": "/mnt/nvme/appdata",
+        "id": "apps",
+        "pool": "",
+        "state": "ok",
+        "target": ""
+      },
+      {
+        "container": "",
+        "env": "",
+        "host": "",
+        "id": "pools",
+        "missing": [],
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/docker/containers",
+        "env": "DOCKER_DIR",
+        "host": "",
+        "id": "docker",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/host/notifications",
+        "env": "NOTIFY_DIR",
+        "host": "",
+        "id": "notify",
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/log",
+        "env": "LOG_DIR",
+        "host": "",
+        "id": "syslog",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/host/etc/hostname",
+        "env": "HOST_HOSTNAME_FILE",
+        "host": "",
+        "id": "hostname",
+        "pool": "",
+        "state": "off"
+      },
+      {
+        "container": "/config",
+        "env": "",
+        "host": "",
+        "id": "config",
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/sys",
+        "env": "HOST_SYS",
+        "host": "",
+        "id": "sys",
+        "pool": "",
+        "state": "ok"
+      },
+      {
+        "container": "/host/proc",
+        "env": "HOST_PROC",
+        "host": "",
+        "id": "proc",
+        "pool": "",
+        "state": "ok"
+      }
+    ],
+    "platform": "unraid",
+    "problems": 0
+  },
+  "titel": "Unraid, appdata exklusiv auf nvme, nvme eingebunden"
+}

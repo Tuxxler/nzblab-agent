@@ -11,11 +11,13 @@ lesen dieselben Dateien). Neu schreiben nur mit NZBLAB_UPDATE_FIXTURES=1.
 Fälle, die vor Paket B an bekannten Fehlern scheitern, sind als erwartete Fehler festgehalten (unittest.expectedFailure):
 B behebt sie und nimmt die Marken heraus (sonst meldet der Lauf «unexpected success»)."""
 import contextlib
+import io
 import json
 import os
 import re
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -149,7 +151,7 @@ def normalize(ans):
             "files": {"pools_missing": dict(sorted((fi.get("pools_missing") or {}).items()))}}
 
 
-# ------------------------------------------------------------------ die 20 Lagen (19 aus dem Plan, L5 = Linux-Vorlage aus Review B)
+# ------------------------------------------------------------------ die 22 Lagen (19 aus dem Plan, L5 = Linux-Vorlage aus Review B, 1.21.1: L6, T6)
 UNRAID_HOST = [("/mnt/user", "/", "fuse.shfs", "shfs", "0:60"), ("/mnt/cache", "/", "btrfs", "/dev/nvme0n1p1", "0:50")]
 UNRAID_OWN = [("/host/mnt/user", "/", "fuse.shfs", "shfs", "0:60"), ("/host/mnt/cache", "/", "btrfs", "/dev/nvme0n1p1", "0:50")]
 
@@ -199,6 +201,14 @@ LAGEN = {
     "T5": dict(platform="truenas", titel="TrueNAS, nur Katalog-Apps, ohne Einbindung",
                tree=["d:/tmp"], own=[], host=[("/mnt/.ix-apps/app_mounts", "/", "zfs", "ix-apps", "0:95")],
                erwartet=("missing", ""), hinweis="ix-apps"),
+    # 1.21.1 (VM-Test 12.12.): Vorlage mit /host/ix-apps, aber ohne Katalog-App (leerer Ordner); apps auf «fast», fast fehlt.
+    # Der leere Ordner ist kein Fund: weiter pool_missing wie T3 (bis 1.21.0 hiess es «ok»)
+    "T6": dict(platform="truenas", titel="TrueNAS, leerer ix-apps-Ordner eingebunden, apps auf fast, fast fehlt",
+               tree=["d:/host/mnt/user/Medien", "d:/host/ix-apps/.hidden"],
+               own=[("/host/mnt/user", "/", "zfs", "tank", "0:90"), ("/host/ix-apps", "/", "zfs", "ix-apps", "0:95")],
+               host=[("/mnt/tank", "/", "zfs", "tank", "0:90"), ("/mnt/fast", "/", "zfs", "fast", "0:92"),
+                     ("/mnt/fast/apps", "/", "zfs", "fast/apps", "0:93"), ("/mnt/.ix-apps/app_mounts", "/", "zfs", "ix-apps", "0:95")],
+               erwartet=("pool_missing", "fast")),
     "S1": dict(platform="synology", titel="Synology, /volume1 nach /host/mnt/user, docker",
                tree=["d:/host/mnt/user/docker/sonarr", "d:/host/mnt/user/video"],
                own=[("/host/mnt/user", "/", "btrfs", "/dev/vg1/volume_1", "0:100")],
@@ -229,11 +239,17 @@ LAGEN = {
                files_root="/host/fs", tree=["d:/host/fs/stacks/sonarr", "d:/host/fs/data/x"],
                own=[("/host/fs/stacks", "/opt/stacks", "ext4", "/dev/sda1", "8:1"), ("/host/fs/data", "/srv", "ext4", "/dev/sda1", "8:1")],
                host=[("/", "/", "ext4", "/dev/sda1", "8:1")], erwartet=("ok", "")),
+    # 1.21.1 (E6b, Echttest Debian mit 1.21.0): Vorlage /srv:/host/fs/data:ro, appdata auf dem Host unter /srv/appdata
+    "L6": dict(platform="linux", titel="Debian wie die Vorlage: /srv nach /host/fs/data, appdata unter /srv/appdata, ohne DISCOVER_ROOTS",
+               files_root="/host/fs", tree=["d:/host/fs/data/appdata/sonarr", "d:/host/fs/data/appdata/sabnzbd",
+                                            "d:/host/fs/data/appdata/jellyfin", "d:/host/fs/data/backup"],
+               own=[("/host/fs/data", "/srv", "ext4", "/dev/sda1", "8:1")],
+               host=[("/", "/", "ext4", "/dev/sda1", "8:1")], erwartet=("ok", "")),
     "L4": dict(platform="linux", titel="Debian, nichts eingebunden", tree=["d:/tmp"], own=[], host=[("/srv/appdata", "/", "ext4", "/dev/sda1", "8:1")],
                erwartet=("missing", ""), hinweis="DISCOVER_ROOTS"),
 }
 # Regel 2: diese Lagen sind «gleich» und müssen normalisiert dieselbe Antwort geben
-GLEICH = (("U1", "T1", "S1", "L1", "L5"), ("U3", "T3"), ("U7", "T5", "L4", "S3"))
+GLEICH = (("U1", "T1", "S1", "L1", "L5", "L6"), ("U3", "T3", "T6"), ("U7", "T5", "L4", "S3"))
 
 
 def make_nas(lage):
@@ -296,7 +312,7 @@ class LagenMatrixTest(unittest.TestCase):
         n = {}
         for s in LAGEN.values():
             n[s["platform"]] = n.get(s["platform"], 0) + 1
-        self.assertEqual(n, {"unraid": 7, "truenas": 5, "synology": 3, "linux": 5})
+        self.assertEqual(n, {"unraid": 7, "truenas": 6, "synology": 3, "linux": 6})
 
     def test_lagen_ohne_zugriff_auf_echte_pfade(self):
         """Die Test-Nähte lenken alles um: kein Lagen-Test sieht den echten /host."""
@@ -469,6 +485,97 @@ class LocateAppsTest(unittest.TestCase):
         with self.nas(["d:/woanders/sonarr", "l:/host/ix-apps=/woanders"]):
             self.assertEqual(a.locate_apps()["state"], "missing")                # Verweis statt Ordner: nie folgen
 
+    def test_ix_apps_leer_zaehlt_nicht(self):
+        """1.21.1 (VM-Test 12.12.): leerer /host/ix-apps (oder nur Versteckte, nur Dateien, nur Verweise) ist kein App-Ordner."""
+        for tree in (["d:/host/ix-apps"], ["d:/host/ix-apps/.zfs"], ["f:/host/ix-apps/liesmich"],
+                     ["d:/woanders/x", "l:/host/ix-apps/sonarr=/woanders"]):
+            with self.nas(tree):
+                loc = a.locate_apps()
+                self.assertEqual((loc["state"], loc["roots"]), ("missing", []), tree)
+        with self.nas(["d:/host/ix-apps", "l:/host/mnt/user/appdata=/mnt/nvme/appdata"],
+                      host=UNRAID_HOST + [("/mnt/nvme", "/", "btrfs", "/dev/nvme1n1p1", "0:70")]):
+            self.assertEqual((a.locate_apps()["state"], a.locate_apps()["pool"]), ("pool_missing", "nvme"))
+        with self.nas(["d:/host/ix-apps/sonarr"]):
+            self.assertEqual(a.locate_apps()["state"], "ok")
+
+    def test_kein_hinweis_ix_apps_wenn_schon_eingebunden(self):
+        """1.21.1, Regel 3: ist /host/ix-apps eingebunden (nur leer), nie «ix-apps» empfehlen."""
+        with self.nas(["d:/host/ix-apps"], host=[("/mnt/.ix-apps/app_mounts", "/", "zfs", "ix-apps", "0:95")]):
+            loc = a.locate_apps()
+            self.assertEqual((loc["state"], loc["hint"]), ("missing", ""))
+
+    def test_pool_missing_nennt_host_pfad(self):
+        """1.21.1: fehlender Pool ohne Fund: host = /mnt/<Pool> aus der Einhängeliste des Hosts, sonst leer (nie geraten)."""
+        with make_nas("U3"):
+            loc = a.locate_apps()
+            self.assertEqual((loc["state"], loc["pool"], loc["host"]), ("pool_missing", "nvme", "/mnt/nvme"))
+        with make_nas("T3"):
+            self.assertEqual(a.locate_apps()["host"], "/mnt/fast")
+        # ZFS-Dataset ohne eigenen Einhängepunkt /mnt/<Pool> beim Host: nichts nennen
+        with self.nas(["d:/host/mnt/user/Filme"], own=UNRAID_OWN,
+                      host=UNRAID_HOST + [("/mnt/tank/appdata", "/", "zfs", "tank/appdata", "0:81")]):
+            loc = a.locate_apps()
+            self.assertEqual((loc["state"], loc["pool"], loc["host"]), ("pool_missing", "tank", ""))
+        with make_nas("U3"):
+            self.assertEqual(a.locate_apps(mounts=([], True))["host"], "")     # ohne Host-Liste nie raten
+        self.assertEqual(a._host_pool_path("../x", ([{"mount": "/mnt/../x"}], False)), "")
+
+    def test_linux_eine_ebene_tiefer(self):
+        """1.21.1 (E6b): /host/fs/<Name>/{appdata,…} ohne Gross/Klein; nicht tiefer, nicht über Verweise, nichts Verstecktes."""
+        with self.nas(["d:/host/fs/data/AppData/sonarr", "d:/host/fs/opt/Stacks/x", "d:/host/fs/tief/a/appdata/y",
+                       "d:/host/fs/.versteckt/appdata/z", "d:/woanders/appdata/w", "l:/host/fs/link=/woanders"],
+                      files_root="/host/fs") as n:
+            loc = a.locate_apps()
+            self.assertEqual(loc["state"], "ok")
+            self.assertEqual(sorted(loc["roots"]), sorted([n.p("/host/fs/data/AppData"), n.p("/host/fs/opt/Stacks")]))
+            self.assertEqual(loc["via"], "fs")
+
+    def test_linux_vorlage_srv_appdata_dienste_gefunden(self):
+        """1.21.1 (E6b, Echttest Debian): mit der Vorlage /srv:/host/fs/data:ro findet /api/discover die Dienste in /srv/appdata,
+        /api/layout meldet apps ok mit Host-Pfad /srv/appdata."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with make_nas("L6") as n:
+            shutil.copy(os.path.join(here, "test_fixtures", "discover", "appdata", "radarr", "config.xml"),
+                        n.p("/host/fs/data/appdata/sonarr/config.xml"))
+            a._SHARE_MEMO.clear()
+            code, body = n.get("/api/discover?keys=0")
+            self.assertEqual(code, 200)
+            self.assertTrue(body.get("available"), body)
+            self.assertTrue(body.get("services"), body)
+            apps = {c["id"]: c for c in n.get("/api/layout")[1]["checks"]}["apps"]
+            self.assertEqual((apps["state"], apps["host"]), ("ok", "/srv/appdata"))
+
+    def test_linux_eine_ebene_tiefer_verweis_nach_aussen(self):
+        with self.nas(["d:/woanders/x", "d:/host/fs/data/frei"], files_root="/host/fs") as n:
+            os.symlink(n.p("/woanders"), n.p("/host/fs/data/appdata"))
+            a._SHARE_MEMO.clear()
+            loc = a.locate_apps()
+            self.assertEqual((loc["state"], loc["roots"]), ("link_outside", []))
+            os.makedirs(n.p("/host/fs/data/apps/sonarr"))
+            os.symlink(n.p("/host/fs/data/apps"), n.p("/host/fs/data/docker"))       # Verweis eine Ebene tiefer: nie folgen
+            a._SHARE_MEMO.clear()
+            self.assertEqual(a.locate_apps()["roots"], [n.p("/host/fs/data/apps")])
+
+    def test_linux_eine_ebene_tiefer_verweis_innerhalb_zaehlt_nie(self):
+        """1.21.1 (Review, Befund 3): appdata -> . bzw. -> ../media machte den Daten- bzw. Medienordner zur App-Wurzel."""
+        with self.nas(["d:/host/fs/data/frei", "d:/host/fs/media/Filme"], files_root="/host/fs") as n:
+            os.symlink(".", n.p("/host/fs/data/appdata"))
+            os.symlink("../media", n.p("/host/fs/data/docker"))
+            a._SHARE_MEMO.clear()
+            loc = a.locate_apps()
+            self.assertEqual((loc["state"], loc["roots"]), ("missing", []))
+
+    def test_linux_tiefer_nur_unter_host_fs(self):
+        # Unraid: eine Ebene unter /host/mnt/user (z. B. Filme/docker) ist nie ein App-Ordner
+        with self.nas(["d:/host/mnt/user/Filme/docker/x", "d:/host/mnt/user/Filme/appdata"]):
+            self.assertEqual(a.locate_apps()["roots"], [])
+
+    def test_linux_tiefer_begrenzt(self):
+        with self.nas([f"d:/host/fs/o{i:03d}" for i in range(a.FS_NESTED_MAX + 5)] + ["d:/host/fs/zzz/appdata/x"],
+                      files_root="/host/fs"):
+            self.assertEqual(a.locate_apps()["roots"], [])                       # nach FS_NESTED_MAX Ordnern Schluss
+        self.assertTrue(16 <= a.FS_NESTED_MAX <= 200)
+
     def test_hinweis_ix_apps(self):
         with self.nas(["d:/tmp"], host=[("/mnt/.ix-apps/app_mounts", "/", "zfs", "ix-apps", "0:95")]):
             loc = a.locate_apps()
@@ -524,6 +631,152 @@ class LocateAppsTest(unittest.TestCase):
             if "appdata" in names:
                 self.assertIn(fn, erlaubt_appdata, f"{fn} nennt «appdata» selbst")
                 self.assertNotIn("docker", names, f"{fn} sucht selbst nach appdata/docker")
+
+
+class IndexOhneAppOrdnerTest(unittest.TestCase):
+    """1.21.1 (Review, Befund 1, Datenschutz): Einstellungen der Container (.env, Schlüssel) kommen nie in Datei-Index, Suche und
+    Duplikate, auch wenn der App-Ordner tiefer liegt (Linux /srv/appdata = /host/fs/data/appdata) oder per DISCOVER_ROOTS genannt ist."""
+
+    def index_paths(self, nas):
+        idx = a.FileIndex(nas.p("/idx.db"), root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)
+        idx.build()
+        with idx.lock:
+            paths = [r[0] for r in idx.db.execute("SELECT p FROM files")]
+        idx.db.close()
+        return paths
+
+    def build(self, lage, extra=()):
+        s = LAGEN[lage]
+        tree = list(s.get("tree", ())) + list(extra)
+        return FakeNas(s["platform"], tree, s.get("own", ()), s.get("host", ()), s.get("env"), s.get("files_root", "/host/mnt/user"))
+
+    def test_l6_index_ohne_appdata(self):
+        with self.build("L6", ["f:/host/fs/data/appdata/plex/.env", "f:/host/fs/data/appdata/sonarr/server.key",
+                               "f:/host/fs/data/backup/a.tar"]) as n, \
+                patch.object(a, "FILES_EXCLUDE", a.files_exclude_default("linux")):
+            paths = self.index_paths(n)
+            self.assertIn("data/backup/a.tar", paths)
+            self.assertFalse([p for p in paths if "appdata" in p.lower()], paths)
+
+    def test_keine_datei_unter_einer_app_wurzel_je_lage(self):
+        """Wächter je Lage (alle Plattformen): keine Datei unter einem Ordner, den locate_apps() als App-Ordner findet."""
+        for lage, s in LAGEN.items():
+            with self.build(lage) as n, patch.object(a, "FILES_EXCLUDE", a.files_exclude_default(s["platform"])):
+                for r in a.locate_apps()["roots"]:
+                    os.makedirs(os.path.join(r, "geheim"), exist_ok=True)
+                    open(os.path.join(r, "geheim", ".env"), "w").close()
+                a._SHARE_MEMO.clear()
+                roots = [os.path.realpath(r) for r in a.locate_apps()["roots"]]
+                for p in self.index_paths(n):
+                    real = os.path.realpath(os.path.join(a.FILES_ROOT, p))
+                    self.assertFalse(any(real == r or real.startswith(r + os.sep) for r in roots), f"{lage}: {p}")
+
+    def test_discover_roots_auch_tiefer_ausgelassen(self):
+        with FakeNas("linux", ["d:/host/fs/data/meine-container/sonarr", "f:/host/fs/data/meine-container/sonarr/.env",
+                               "f:/host/fs/data/film.mkv"], env={"DISCOVER_ROOTS": ["/host/fs/data/meine-container"]},
+                     files_root="/host/fs") as n:
+            paths = self.index_paths(n)
+            self.assertIn("data/film.mkv", paths)
+            self.assertFalse([p for p in paths if "meine-container" in p], paths)
+
+    def test_discover_roots_ist_der_ausweg_fuer_normale_ordner(self):
+        """Linux: ein normaler Ordner /srv/docker fällt ohne Variable aus dem Index; mit DISCOVER_ROOTS zählen nur die genannten."""
+        tree = ["f:/host/fs/data/docker/film.mkv", "d:/host/fs/data/meine/sonarr", "f:/host/fs/data/meine/sonarr/.env"]
+        with FakeNas("linux", tree, files_root="/host/fs") as n:
+            self.assertNotIn("data/docker/film.mkv", self.index_paths(n))
+        with FakeNas("linux", tree, env={"DISCOVER_ROOTS": ["/host/fs/data/meine"]}, files_root="/host/fs") as n:
+            paths = self.index_paths(n)
+            self.assertIn("data/docker/film.mkv", paths)
+            self.assertFalse([p for p in paths if "meine" in p], paths)
+
+    def test_unraid_freigaben_docker_und_apps_bleiben_im_index(self):
+        """Unraid: «docker» oder «apps» können normale Freigaben sein, nur appdata fällt heraus (wie bis 1.21.0)."""
+        with FakeNas("unraid", ["d:/host/mnt/user/appdata/radarr", "f:/host/mnt/user/appdata/radarr/x.key",
+                                "f:/host/mnt/user/docker/film.mkv", "f:/host/mnt/user/apps/a.iso"],
+                     UNRAID_OWN, UNRAID_HOST) as n:
+            paths = self.index_paths(n)
+            self.assertIn("docker/film.mkv", paths)
+            self.assertIn("apps/a.iso", paths)
+            self.assertFalse([p for p in paths if p.startswith("appdata")], paths)
+
+    def test_kein_ordner_unter_anderem_namen_ausgelassen(self):
+        """Fund der Standardsuche zählt im Index nur unter einem App-Namen: ein Medienordner wird nie als App-Ordner ausgelassen."""
+        with FakeNas("linux", ["f:/host/fs/data/Filme/a.mkv", "d:/host/fs/data/appdata/x"], files_root="/host/fs") as n:
+            with patch.object(a, "app_dir_ids", lambda: (set(), {(os.stat(n.p("/host/fs/data/Filme")).st_dev,
+                                                                     os.stat(n.p("/host/fs/data/Filme")).st_ino)})):
+                self.assertIn("data/Filme/a.mkv", self.index_paths(n))
+
+
+class AlterIndexTest(unittest.TestCase):
+    """1.21.1 (Nach-Review): ein Index aus 1.21.0 (ohne meta «fmt», mit Einträgen unter /host/fs/data/appdata) wird beim Start
+    bereinigt und gilt als fällig; Suche und Duplikate liefern die alten App-Einträge schon vor dem Neubau nicht mehr aus."""
+
+    TREE = ["f:/host/fs/data/appdata/plex/.env", "f:/host/fs/data/appdata/sonarr/server.key", "f:/host/fs/data/film.mkv",
+            "f:/host/fs/data/app_data_x/a.txt"]
+
+    def alter_index(self, n, rows):
+        db = n.p("/idx.db")
+        idx = a.FileIndex(db, root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)
+        idx.build()
+        with idx.lock:
+            idx.db.execute("DELETE FROM meta WHERE k='fmt'")                  # wie 1.21.0: kein Stand
+            idx.db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", rows)
+            idx.db.executemany("INSERT OR REPLACE INTO hashes VALUES (?,?,?,?)", [(r[0], r[3], r[4], "x") for r in rows if not r[2]])
+            idx.db.commit()
+        idx.db.close()
+        return db
+
+    def rows(self):
+        return [("data/appdata", "appdata", 1, 0, 1), ("data/appdata/plex", "plex", 1, 0, 1),
+                ("data/appdata/plex/.env", ".env", 0, 10, 1), ("data/appdata/sonarr/server.key", "server.key", 0, 10, 1)]
+
+    def test_alter_index_bereinigt_und_faellig(self):
+        with FakeNas("linux", self.TREE, files_root="/host/fs") as n, \
+                patch.object(a, "FILES_EXCLUDE", a.files_exclude_default("linux")):
+            db = self.alter_index(n, self.rows())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                idx = a.FileIndex(db, root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)
+            self.assertIn("älterer Index", out.getvalue())
+            self.assertFalse(idx.has_sizes)
+            self.assertTrue(a.files_due(int(idx.meta("last", "0")), time.time(), idx.has_sizes))     # sofort neu bauen
+            self.assertEqual(idx.search("env"), [])
+            self.assertEqual(idx.search("server.key"), [])
+            self.assertEqual(idx.search("appdata"), [])
+            self.assertEqual([r["path"] for r in idx.search("film")], ["data/film.mkv"])           # Rest bleibt nutzbar
+            self.assertIn("data/app_data_x/a.txt", [r["path"] for r in idx.search("app_data_x")])   # «_» im Löschen wörtlich
+            with idx.lock:
+                self.assertEqual(idx.db.execute("SELECT count(*) FROM hashes WHERE p LIKE 'data/appdata%'").fetchone()[0], 0)
+            idx.build()
+            self.assertEqual(idx.meta("fmt"), str(a.INDEX_FMT))
+            self.assertTrue(idx.has_sizes)
+            self.assertEqual(idx.search("env"), [])
+            idx.db.close()
+            idx2 = a.FileIndex(db, root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)       # neuer Stand: nichts mehr zu tun
+            self.assertTrue(idx2.has_sizes)
+            idx2.db.close()
+
+    def test_alter_index_ohne_bestimmbare_app_ordner_wird_geleert(self):
+        with FakeNas("linux", self.TREE, files_root="/host/fs") as n:
+            db = self.alter_index(n, self.rows())
+            with patch.object(a, "app_dir_paths", side_effect=OSError("x")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                idx = a.FileIndex(db, root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)
+            self.assertEqual(idx.search("film"), [])
+            self.assertFalse(idx.has_sizes)
+            idx.db.close()
+
+    def test_run_indexer_baut_alten_index_sofort_neu(self):
+        with FakeNas("linux", self.TREE, files_root="/host/fs") as n:
+            db = self.alter_index(n, self.rows())
+            idx = a.FileIndex(db, root=a.FILES_ROOT, exclude=a.FILES_EXCLUDE)
+            calls = []
+            stop = __import__("threading").Event()
+            with patch.object(idx, "build", lambda: (calls.append("build"), stop.set())), \
+                    patch.object(idx, "precompute", lambda *x, **k: (calls.append("precompute"), stop.set())):
+                a.run_indexer(idx, stop)
+            self.assertEqual(calls, ["build"])           # kein precompute auf dem alten Stand
+            idx.db.close()
 
 
 class LayoutPlattformTest(unittest.TestCase):
@@ -585,7 +838,7 @@ class LayoutPlattformTest(unittest.TestCase):
             for c in body["checks"]:
                 self.assertEqual(set(c) >= {"id", "state", "env", "container", "host", "pool"}, True, c["id"])
                 self.assertRegex(c["pool"], r"^[A-Za-z0-9._-]{0,64}$")
-            self.assertEqual(body["api_level"], 18)
+            self.assertEqual(body["api_level"], 19)
 
     def _standard(self, lage, extra=()):
         """Lage plus alles, was die Vorlage Pflicht einbindet (sys, proc, Meldungen bei Unraid), freiwillige Teile weggelassen."""
@@ -595,7 +848,7 @@ class LayoutPlattformTest(unittest.TestCase):
 
     def test_standardinstallation_ohne_probleme(self):
         """Review C: Standardinstallation je Plattform → problems == 0 (docker, syslog, hostname sind freiwillig: «off»)."""
-        for lage in ("U1", "T1", "S1", "L5"):
+        for lage in ("U1", "T1", "S1", "L5", "L6"):
             with self._standard(lage) as n, patch.object(a, "HOST_SYS", n.p("/host/sys")), patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("DOCKER_DIR", None)
                 body = n.get("/api/layout")[1]
@@ -652,6 +905,68 @@ class LayoutPlattformTest(unittest.TestCase):
 
     def test_info_feature_layout(self):
         self.assertIn("layout", a.agent_features())
+
+
+API_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_fixtures", "layout_api")
+
+
+def _ohne_prefix(v, prefix):
+    """Pfade im Scheinbaum ohne den Ordner des Tests (so wie im echten Container)."""
+    if isinstance(v, dict):
+        return {k: _ohne_prefix(x, prefix) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_ohne_prefix(x, prefix) for x in v]
+    if isinstance(v, str) and v.startswith(prefix):
+        return v[len(prefix):] or "/"
+    return v
+
+
+def layout_api_doc(lage):
+    """2.122 G: echte /api/layout-Antwort der Lage wie bei einer Standardinstallation (sys, proc, Unraid-Meldungen eingebunden,
+    freiwillige Teile aus, /config bleibt erhalten). Die App-Tests (GleichFuerAlleTest) lesen genau diese Antworten."""
+    s = LAGEN[lage]
+    tree = list(s.get("tree", ())) + ["d:/host/sys/class", "f:/host/proc/stat", "d:/host/notifications"]
+    nas = FakeNas(s["platform"], tree, s.get("own", ()), s.get("host", ()), s.get("env"), s.get("files_root", "/host/mnt/user"))
+    with nas, patch.object(a, "HOST_SYS", nas.p("/host/sys")), patch.object(a, "LOGS_ON", False), \
+            patch.object(a, "HOST_HOSTNAME_FILE", nas.p("/host/etc/hostname")), \
+            patch.dict(a.CONFIG_STATE, {"persistent": True}), patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("DOCKER_DIR", None)
+        code, body = nas.get("/api/layout")
+        assert code == 200, (lage, code)
+        body = _ohne_prefix(body, nas.d)
+    return {"id": lage, "titel": s["titel"], "erwartet": {"state": s["erwartet"][0], "pool": s["erwartet"][1]}, "layout": body}
+
+
+class LayoutApiFixtureTest(unittest.TestCase):
+    """2.122 G: test_fixtures/layout_api/<Lage>.json = echte /api/layout-Antwort je Lage (für die App). Neu schreiben nur mit
+    NZBLAB_UPDATE_FIXTURES=1; sonst muss jede Datei genau der heutigen Antwort entsprechen (Agent und App bleiben gleich)."""
+
+    def test_layout_antworten_fuer_die_app(self):
+        if UPDATE:
+            os.makedirs(API_DIR, exist_ok=True)
+            for lage in LAGEN:
+                with open(os.path.join(API_DIR, f"{lage}.json"), "w", encoding="utf-8") as f:
+                    json.dump(layout_api_doc(lage), f, ensure_ascii=False, indent=2, sort_keys=True)
+                    f.write("\n")
+        self.assertEqual(sorted(os.listdir(API_DIR)), sorted(f"{x}.json" for x in LAGEN))
+        for lage in LAGEN:
+            with open(os.path.join(API_DIR, f"{lage}.json"), encoding="utf-8") as f:
+                doc = json.load(f)
+            self.assertEqual(doc, layout_api_doc(lage), f"{lage}: Datei weicht ab (NZBLAB_UPDATE_FIXTURES=1 schreibt neu)")
+            txt = json.dumps(doc)
+            self.assertNotIn("nzblab-layout-", txt, f"{lage}: Pfad des Tests in der Datei")
+            apps = {c["id"]: c for c in doc["layout"]["checks"]}["apps"]
+            self.assertEqual((apps["state"], apps["pool"]), tuple(LAGEN[lage]["erwartet"]), lage)
+
+    def test_export_nimmt_die_dateien_mit(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        exp_path = os.path.join(here, "..", "tool", "export-agent-public.sh")
+        if not os.path.exists(exp_path):
+            self.skipTest("nur im privaten Repo (öffentliches Repo hat kein tool/)")
+        with open(exp_path, encoding="utf-8") as f:
+            exp = f.read()
+        for lage in LAGEN:
+            self.assertIn(f"test_fixtures/layout_api/{lage}.json", exp, lage)
 
 
 def _agent_src():

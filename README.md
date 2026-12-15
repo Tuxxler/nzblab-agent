@@ -152,7 +152,7 @@ Variables for folders (all paths are container paths; the defaults fit the templ
 | Variable | Default | Meaning |
 |---|---|---|
 | `FILES_ROOT` | `/host/mnt/user` | root of the file index (Linux template: `/host/fs`) |
-| `FILES_EXCLUDE` | per platform (Unraid `appdata,system,domains,isos`, Synology `@*,#*,appdata,apps,docker`, TrueNAS `ix-applications,.ix-apps,.system,appdata,apps,docker`, Linux `appdata,apps,docker,stacks,compose`; platform `unknown` = like Unraid). On Synology, TrueNAS and Linux always included: every folder the agent looks for as an app folder (container settings stay out of the index); on Unraid only appdata, because “apps” or “docker” can be normal shares there | top-level folders the index skips; a value you set wins |
+| `FILES_EXCLUDE` | per platform (Unraid `appdata,system,domains,isos`, Synology `@*,#*,appdata,apps,docker`, TrueNAS `ix-applications,.ix-apps,.system,appdata,apps,docker`, Linux `appdata,apps,docker,stacks,compose`; platform `unknown` = like Unraid). On Synology, TrueNAS and Linux always included: every folder the agent looks for as an app folder (container settings stay out of the index); on Unraid only appdata, because “apps” or “docker” can be normal shares there. From 1.21.1 the index also skips, at every level, the app folders the agent finds (e.g. `/host/fs/data/appdata`) and every folder in `DISCOVER_ROOTS`; on Linux, Synology and TrueNAS a normal folder like `/srv/docker` or `/srv/apps` therefore counts as an app folder and is missing from the index (way out: rename the folder or name your app folders yourself with `DISCOVER_ROOTS`; then the index skips only those and the names in `FILES_EXCLUDE`) | top-level folders the index skips; a value you set wins |
 | `DISCOVER_ROOTS` | empty | folders with the settings of your services (comma-separated); if set, it replaces the automatic search. A wrong path is reported |
 | `CACHE_ROOTS` | `/host/mnt/cache` | cache pools for the mover view (empty = none) |
 | `CONFIG_DIR` | `/config` | where token and history are stored |
@@ -165,6 +165,7 @@ Variables for folders (all paths are container paths; the defaults fit the templ
 | `PRICES_FILE` | empty | external price list |
 | `MEDIA_MOVIE_DIRS`, `MEDIA_SERIES_DIRS` | automatic | your own movie and series folders (relative to the file index root) |
 | `DATASET_SIZES` | `0` | ZFS dataset sizes (1 = on) |
+| `NZBLAB_PRECHECK` | `60` | from 1.22: pre-check every that many seconds (15–3600), `0` = off; invalid → 60 and one log line. If nobody fetches the result for 30 min, only every 300 s; after 24 h without a fetch it pauses completely. See "From 1.22" |
 
 On Linux the agent does not guess below `/host/fs`: it looks for `appdata`, `apps`, `docker`, `stacks` and `compose`, otherwise it asks you
 for `DISCOVER_ROOTS`. On TrueNAS with apps on a second pool, add `/mnt/<pool>:/host/mnt/<pool>:ro` (the template has an example line).
@@ -272,6 +273,7 @@ bearer tokens, cookie lines, keys and passwords, long random strings). The token
 | `GET /api/hello?nonce=<32 hex characters>` | without token, from 1.11.0: the app's home-network check, see below |
 | `GET /api/info` | version, hostname, measuring interval, measuring since; from 1.13.0 `config_persistent`, `token_source` (`env`, `file`, `new`) and `warnings` (`[{"code": "config_not_persistent", "de": …, "en": …}]`, with the fix); from 1.14.0 `host_os` (os-release mounted) and `host_fs` (folders under `/host/fs`); from 1.15.0 `api_level` (number, 15), `features` (enabled extras: `boots`, `disktemps`, `health`, `smart`, `backups`, `raid`, `net`, `logs`; from 1.16.0 `discover` and `discover_keys`, `api_level` 16), `last_boot`, `boots_7d`, `sampling_ok` |
 | `GET /api/layout` | From 1.21 (API level 18): one checklist "what the agent sees and what is missing": `platform` (unraid, truenas, synology, linux, unknown) and `checks` (files, apps, pools, docker, notify, syslog, hostname, config, sys, proc), each with `state`, `env`, `container`, `host` (host path from the mount tables, otherwise empty), `pool`; apps also has `hint`. Token required, no list of shares. `/api/info` has `platform` from 1.21 |
+| `GET /api/snapshot` | token required, from 1.22 (API level 19): what the pre-check computed last, see "From 1.22" |
 | `GET /api/now` | current values (measured anew at most every 2 s) |
 | `GET /api/history?hours=24` | up to 192 h all measurements, beyond that hourly values (`res=hour` forces hourly values) |
 | `GET /api/today?hours=24` | "Today": events from all sources, newest first, with a summary and which sources are missing |
@@ -490,6 +492,17 @@ Full text: [`LICENSE`](LICENSE).
 
 Features and fixes by agent version.
 
+### From 1.22: the agent computes ahead
+- **Pre-check:** the agent computes the answers the app fetches on every check in the background (first round 10 s after start, then every `NZBLAB_PRECHECK` seconds, default 60, 15–3600, `0` = off). If nobody fetches the result for 30 min, it only computes every 300 s; the next fetch starts a fresh round at once and the normal pace returns. If nobody fetches the result for 24 h (no app any more), the pre-check pauses completely until the app asks again. The pre-check itself never queries a disk: SMART only comes from memory, backups from the last scan, "clean up" from the file index (recomputed only when the index changed, at most every 15 min); otherwise it only reads files the agent reads anyway (system log, download history in appdata).
+- **New:** `GET /api/snapshot` (API level 19, token required like every other endpoint, `Cache-Control: no-store`). Answer: `enabled`, `interval_s`, `idle` (idle pace), `at` (Unix seconds of the last round), `age_s` (computed when fetched), `duration_ms` (duration of the round) and `parts`. The key in `parts` is the exact path the app fetches: `/api/info`, `/api/now`, `/api/today?hours=24`, `/api/raid`, `/api/backups`, `/api/smart`, `/api/files/cleanup` (with file index), on Linux servers `/api/host` and `/api/filesystems`. Each part is `{"ok": true, "ms", "data"}` with exactly the endpoint's answer (same function) or `{"ok": false, "ms", "error"}` with a short text without paths. An error in one part does not stop the round. If an index run holds the file index, the round waits at most 1 s for it: then the remembered result (at most 15 min old) or `{"ok": false, "error": "Index beschäftigt"}`. Before the first round and on the first fetch after the pause: `at`, `age_s`, `duration_ms` = `null`, `parts` empty. With `NZBLAB_PRECHECK=0`: `{"enabled": false, "interval_s": 0, "parts": {}}`.
+- `/api/info` reports `precheck_s` (0 = off), `features` contains `snapshot` while the pre-check runs. No keys and no token in the snapshot; only the last round is kept in memory (at most 2 MB per part).
+
+### From 1.21.1: fixes from the real-system test
+- **Linux:** app folders are also found one level below `/host/fs/<name>` (template `/srv:/host/fs/data:ro` with `/srv/appdata`); before, the agent found no services there.
+- **TrueNAS:** an empty `/host/ix-apps` (no catalog app) no longer counts as an app folder; a missing pool is reported again. `/api/layout` names the host path `/mnt/<pool>` for a missing pool when the host mounts it there.
+- **File index:** app folders (found ones and those in `DISCOVER_ROOTS`) are now left out of the index, search and duplicates at every level, not only at the top (container settings stay out).
+- **Log:** when the app cancels a request (or closes a TLS connection without a request), the agent no longer writes an error traceback.
+
 ### From 1.21: same for everyone
 - **One search for appdata, apps and docker** on Unraid, TrueNAS, Synology and Linux (`/api/today`, `/api/appdata`, `/api/discover` and the SABnzbd history now say the same); upper and lower case do not matter; extra pools under `/host/mnt/<pool>`; TrueNAS catalog apps via `/host/ix-apps` (new line in the TrueNAS template, read-only).
 - **New:** `GET /api/layout` (API level 18) and `platform` in `/api/info`; `FILES_EXCLUDE` default per platform. See "Own folders".
@@ -637,8 +650,10 @@ Lidarr, Readarr, Whisparr and other services are not reported.
 **Where it searches:** `DISCOVER_ROOTS` (container paths, comma-separated), otherwise from 1.21 all of these (upper and lower case do not matter, every
 folder found counts): `appdata`, `apps` and `docker` under `<FILES_ROOT>` (Unraid `/mnt/user` → `/host/mnt/user`, TrueNAS own datasets as in
 `compose/truenas.yml`, Synology `/volume1/docker`), the same names in every extra pool mounted as `/host/mnt/<pool>`, under `/host/fs`
-(Linux) also `stacks` and `compose`, and the TrueNAS catalog apps in `/host/ix-apps` (the TrueNAS template mounts
-`/mnt/.ix-apps/app_mounts` there, read-only). More in "Own folders" below. The agent has no `docker.sock` and needs none.
+(Linux) also `stacks` and `compose`, from 1.21.1 also one level deeper (`/host/fs/<name>/appdata` etc., e.g. `/srv/appdata` with the
+Linux template `/srv:/host/fs/data:ro`; no deeper search, links only inside `/host/fs`), and the TrueNAS catalog apps in
+`/host/ix-apps` (the TrueNAS template mounts `/mnt/.ix-apps/app_mounts` there, read-only; from 1.21.1 the folder only counts
+when at least one app is in it). More in "Own folders" below. The agent has no `docker.sock` and needs none.
 
 **Limits and security:**
 

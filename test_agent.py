@@ -155,7 +155,7 @@ class AgentTest(unittest.TestCase):
                 urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": "Bearer falsch"}))
             self.assertEqual(e.exception.code, 401, path)
         info = json.load(urllib.request.urlopen(urllib.request.Request(base + "/api/info", headers={"Authorization": "Bearer geheim"})))
-        self.assertEqual(info["version"], "1.21.0")
+        self.assertEqual(info["version"], "1.22.0")
         srv.shutdown()
 
 
@@ -2088,7 +2088,7 @@ class Agent115Test(unittest.TestCase):
             code, info, _ = srv.get("/api/info")
             for k in ("api_level", "features", "last_boot", "boots_7d", "sampling_ok"):
                 self.assertIn(k, info)
-            self.assertEqual(info["api_level"], 18)
+            self.assertEqual(info["api_level"], 19)
             self.assertIn("boots", info["features"])
             self.assertNotIn("smart", info["features"])
             self.assertNotIn("logs", info["features"])
@@ -2740,7 +2740,7 @@ class DiscoverTest(unittest.TestCase):
                 code, info, _ = srv.get("/api/info")
                 self.assertIn("discover", info["features"])
                 self.assertIn("discover_keys", info["features"])
-                self.assertEqual(info["api_level"], 18)
+                self.assertEqual(info["api_level"], 19)
                 with patch.object(a, "DISCOVER_KEYS", False):
                     code, info, _ = srv.get("/api/info")
                 self.assertIn("discover", info["features"])
@@ -5640,7 +5640,7 @@ class Agent1205Test(unittest.TestCase):
             for k in ("downloads", "failed", "errors", "warnings", "unread", "problems", "notices"):
                 self.assertIsInstance(r["summary"][k], int, k)
             code, info, _ = srv.get("/api/info")
-            self.assertEqual(info["version"], "1.21.0")
+            self.assertEqual(info["version"], "1.22.0")
             self.assertIn(info["hostname_file"], (True, "missing", "dir", "invalid"))
             self.assertEqual(srv.get("/api/today", tok="falsch")[0], 401)      # Token-Schutz unverändert
             self.assertEqual(srv.get("/api/today", tok=None)[0], 401)
@@ -5656,7 +5656,7 @@ class Agent1205Test(unittest.TestCase):
         self.assertIn("enter /boot/config/wireguard as the HOST path", desc["/host/boot/config/wireguard"])
         self.assertIn("enter /var/log as the HOST path", desc["/host/log"])
         self.assertIn("Log excerpts (optional)", desc["/host/log"])
-        self.assertTrue(root.findtext("Changes").startswith("1.21.0:"))
+        self.assertTrue(root.findtext("Changes").startswith("1.22.0:"))
 
 
 class FilesScheduleTest(unittest.TestCase):
@@ -6428,3 +6428,466 @@ class Agent1212Test(unittest.TestCase):
         t = self._today()
         self.assertEqual(t.sab_db(), f"{sab}/admin/history1.db")
         self.assertEqual([x["title"] for x in t.downloads(0)], ["Heruntergeladen: Test.Datei"])
+
+
+class Agent1211AbbruchTest(unittest.TestCase):
+    """1.21.1 (A1, Echttest): bricht der Client ab (Seitenwechsel in der App, TLS ohne Anfrage zu), schreibt der Agent keinen
+    Traceback ins Log; echte Fehler weiterhin schon."""
+
+    def setUp(self):
+        self.cfg = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cfg, True)
+        self.patches = [patch.object(a, "CONFIG", self.cfg),
+                        patch.object(a, "TLS_STATE", {"enabled": False, "fingerprint": "", "source": "", "error": ""})]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
+        self.servers = []
+        self.addCleanup(lambda: [(s.shutdown(), s.server_close()) for s in self.servers])
+
+    def start(self, tls=False):
+        ctx = a.setup_tls() if tls else None
+        if tls and ctx is None:
+            self.skipTest("TLS nicht verfügbar")
+        srv = a.make_server("127.0.0.1", 0, a.make_handler(a.Store(":memory:"), lambda: {}, "geheim"), tls=ctx, http=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.servers.append(srv)
+        return srv
+
+    @staticmethod
+    def rst(sock):
+        """Verbindung hart beenden (RST statt FIN), wie eine abgebrochene Anfrage."""
+        import struct
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+
+    def run_quiet(self, fn):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            fn()
+            time.sleep(0.3)        # Server-Fäden fertig laufen lassen
+        return out.getvalue() + err.getvalue()
+
+    def test_client_gone_erkennt_auch_verkettete_ausnahmen(self):
+        import ssl
+        for e in (BrokenPipeError(), ConnectionResetError(), ConnectionAbortedError(), ssl.SSLEOFError()):
+            self.assertTrue(a.client_gone(e), type(e).__name__)
+        outer = RuntimeError("x")
+        outer.__context__ = BrokenPipeError()
+        self.assertTrue(a.client_gone(outer))
+        for e in (ValueError(), OSError(5, "io"), TimeoutError(), None):
+            self.assertFalse(a.client_gone(e), repr(e))
+
+    def test_ausgehender_reset_wird_weiter_geloggt(self):
+        """Review 1.21.1, Befund 2: ein Reset einer AUSGEHENDEN Verbindung (SABnzbd, Plex, ntfy …) ist ein echter Fehler: Logzeile."""
+        def lauf():
+            try:
+                try:
+                    raise ConnectionResetError(104, "Connection reset by peer")
+                except ConnectionResetError:
+                    raise ValueError("Antwort von SABnzbd unlesbar")
+            except ValueError as e:
+                self.assertEqual(a.log_internal_error("/api/x", e), {"error": a.INTERNAL_ERROR})
+            self.assertEqual(a.log_internal_error("/api/y", BrokenPipeError(32, "Broken pipe")), {"error": a.INTERNAL_ERROR})
+        log = self.run_quiet(lauf)
+        self.assertIn("Fehler in /api/x: ValueError", log)
+        self.assertIn("Fehler in /api/y: BrokenPipeError", log)
+
+    def test_reply_auf_totem_socket_still(self):
+        """reply() schreibt in einen geschlossenen Socket: keine Ausnahme nach aussen (sonst reply(500) und doppelter Traceback)."""
+        H = a.make_handler(a.Store(":memory:"), lambda: {}, "geheim")
+
+        class Tot:
+            def write(self, _b):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                pass
+        h = H.__new__(H)
+        h.wfile, h.request_version, h.requestline, h.command = Tot(), "HTTP/1.1", "GET /api/info HTTP/1.1", "GET"
+        h.client_address, h.close_connection = ("127.0.0.1", 1), False
+        self.assertIsNone(h.reply(200, {"x": 1}))
+        self.assertTrue(h.close_connection)
+
+    def test_handle_error_still_nur_bei_client_weg(self):
+        srv = self.start()
+
+        def weg():
+            try:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            except ConnectionResetError:
+                srv.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(self.run_quiet(weg), "")
+
+        def echt():
+            try:
+                raise ValueError("echter Fehler")
+            except ValueError:
+                srv.handle_error(None, ("127.0.0.1", 1))
+        self.assertIn("ValueError", self.run_quiet(echt))       # echte Fehler bleiben sichtbar
+
+    def test_abgebrochene_anfrage_ohne_traceback(self):
+        srv = self.start()
+
+        def lauf():
+            for i in range(15):
+                s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+                s.sendall(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer geheim\r\n" + (b"\r\n" if i % 2 else b""))
+                self.rst(s)
+        log = self.run_quiet(lauf)
+        self.assertNotIn("Traceback", log)
+        self.assertNotIn("Exception occurred", log)
+        self.assertEqual(Server115(a.Store(":memory:")).get("/api/info")[0], 200)     # Agent antwortet weiter
+
+    def test_tls_ohne_anfrage_ohne_traceback(self):
+        import ssl
+        if not shutil.which("openssl"):
+            self.skipTest("openssl fehlt")
+        srv = self.start(tls=True)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+
+        def lauf():
+            for i in range(6):
+                raw = socket.create_connection(("127.0.0.1", srv.server_port), timeout=5)
+                s = ctx.wrap_socket(raw)          # Handshake fertig, dann ohne Anfrage weg
+                if i % 2:
+                    s.sendall(b"GET /api/info HTTP/1.1\r\n")
+                self.rst(s)
+        log = self.run_quiet(lauf)
+        self.assertNotIn("Traceback", log)
+        self.assertNotIn("Exception occurred", log)
+
+
+class Precheck122Test(unittest.TestCase):
+    """1.22 «Agent rechnet vor»: NZBLAB_PRECHECK, Klasse Precheck, GET /api/snapshot, info_reply = /api/info."""
+
+    def test_variable_takt_grenzen_und_aus(self):
+        self.assertEqual(a.parse_precheck(""), (60, ""))
+        self.assertEqual(a.parse_precheck(None), (60, ""))
+        self.assertEqual(a.parse_precheck("0"), (0, ""))
+        self.assertEqual(a.parse_precheck(" 15 "), (15, ""))
+        self.assertEqual(a.parse_precheck("3600"), (3600, ""))
+        for bad in ("14", "3601", "-5", "abc", "1.5", "99999999999999999999"):
+            v, note = a.parse_precheck(bad)
+            self.assertEqual(v, 60, bad)
+            self.assertIn("NZBLAB_PRECHECK", note, bad)
+
+    def test_feature_und_info_precheck_s(self):
+        with patch.object(a, "PRECHECK_S", 60):
+            self.assertIn("snapshot", a.agent_features())
+            self.assertEqual(a.info_reply(a.Store(":memory:"))["precheck_s"], 60)
+        with patch.object(a, "PRECHECK_S", 0):
+            self.assertNotIn("snapshot", a.agent_features())
+            self.assertEqual(a.info_reply(a.Store(":memory:"))["precheck_s"], 0)
+
+    def test_leerlauf_nach_30_minuten_und_zurueck(self):
+        t = [1000.0]
+        p = a.Precheck([], interval=60, clock=lambda: t[0])
+        self.assertEqual(p.next_wait(), 60)
+        t[0] += 1799
+        self.assertEqual(p.next_wait(), 60)
+        t[0] += 1
+        self.assertEqual(p.next_wait(), 300)            # 30 Min. ohne Abruf: Leerlauf
+        r = p.reply()
+        self.assertTrue(r["idle"])
+        self.assertTrue(p.kick.is_set())                # Abruf im Leerlauf: gleich eine Runde
+        self.assertEqual(p.next_wait(), 60)             # und wieder der normale Takt
+        self.assertFalse(p.reply()["idle"])
+        slow = a.Precheck([], interval=3600, clock=lambda: t[0])
+        t[0] += 4000
+        self.assertEqual(slow.next_wait(), 3600)        # ein längerer eigener Takt bleibt im Leerlauf
+
+    def test_aus_liefert_leeren_stand(self):
+        calls = []
+        p = a.Precheck([("/api/now", lambda: calls.append(1) or {})], interval=0)
+        self.assertFalse(p.enabled)
+        self.assertIsNone(p.run_once())
+        stop = threading.Event()
+        p.loop(stop, first_wait=0)                      # kehrt sofort zurück, kein Faden läuft
+        self.assertEqual(calls, [])
+        self.assertEqual(p.reply(), {"enabled": False, "interval_s": 0, "parts": {}})
+        srv = Server115(precheck=p)
+        try:
+            self.assertEqual(srv.get("/api/snapshot")[1], {"enabled": False, "interval_s": 0, "parts": {}})
+        finally:
+            srv.close()
+
+    def test_fehler_einer_teilpruefung_bricht_runde_nicht_ab(self):
+        def kaputt():
+            raise OSError("/host/fs/geheim/pfad token=abc123")
+        p = a.Precheck([("/api/raid", kaputt), ("/api/now", lambda: {"cpu": 3})], interval=60)
+        with contextlib.redirect_stdout(io.StringIO()):
+            snap = p.run_once()
+        self.assertEqual(snap["parts"]["/api/raid"]["ok"], False)
+        self.assertNotIn("geheim", snap["parts"]["/api/raid"]["error"])
+        self.assertNotIn("abc123", snap["parts"]["/api/raid"]["error"])
+        self.assertNotIn("data", snap["parts"]["/api/raid"])
+        self.assertEqual(snap["parts"]["/api/now"], {"ok": True, "ms": snap["parts"]["/api/now"]["ms"], "data": {"cpu": 3}})
+        self.assertIsInstance(snap["parts"]["/api/now"]["ms"], int)
+
+    def test_speicher_begrenzt_je_teil(self):
+        p = a.Precheck([("/api/now", lambda: {"x": "a" * 5000})], interval=60)
+        with patch.object(a, "PRECHECK_PART_MAX", 1000):
+            snap = p.run_once()
+        self.assertEqual(snap["parts"]["/api/now"]["error"], "zu gross")
+
+    def test_snapshot_nur_mit_token(self):
+        srv = Server115()
+        try:
+            self.assertEqual(srv.get("/api/snapshot", tok=None)[0], 401)
+            self.assertEqual(srv.get("/api/snapshot", tok="falsch")[0], 401)
+            code, body, hdr = srv.get("/api/snapshot")
+            self.assertEqual(code, 200)
+            self.assertEqual(hdr.get("Cache-Control"), "no-store")
+            if a.PRECHECK_S:                            # Faden läuft in Tests nicht: noch kein Stand
+                self.assertEqual((body["enabled"], body["at"], body["parts"]), (True, None, {}))
+        finally:
+            srv.close()
+
+    def test_snapshot_gleich_wie_endpunkte_und_ohne_geheimnis(self):
+        st = a.Store(":memory:")
+        today = a.Today(st)
+        p = a.Precheck(a.precheck_parts(st, lambda: {}, today=today), interval=60)
+        srv = Server115(st, today=today, precheck=p)
+        try:
+            snap = p.run_once()
+            print(f"\nVorprüfung: eine Runde {snap['duration_ms']} ms "
+                  "(" + ", ".join(f"{k} {v['ms']}" for k, v in snap["parts"].items()) + ")", flush=True)
+            code, body, _ = srv.get("/api/snapshot")
+            self.assertEqual(code, 200)
+            for k in ("enabled", "interval_s", "at", "age_s", "duration_ms", "parts"):
+                self.assertIn(k, body)
+            self.assertEqual(body["interval_s"], 60)
+            self.assertLessEqual(body["age_s"], 2)
+            want = {"/api/info", "/api/now", "/api/today?hours=24", "/api/raid", "/api/backups", "/api/smart"}
+            self.assertTrue(want <= set(body["parts"]), body["parts"].keys())
+            for name, part in body["parts"].items():
+                self.assertTrue(part["ok"], (name, part))
+                if name == "/api/today?hours=24":
+                    live = srv.get(name)[1]
+                    self.assertEqual(part["data"]["summary"], live["summary"])
+                    self.assertEqual(part["data"]["sources"], live["sources"])
+                else:
+                    self.assertEqual(part["data"], srv.get(name)[1], name)   # info_reply == /api/info usw.
+            self.assertEqual(body["parts"]["/api/info"]["data"]["secure"], False)
+            txt = json.dumps(body)
+            self.assertNotIn("geheim", txt)            # Token des Test-Servers
+            for k in ("token", "apikey", "api_key", "password"):
+                self.assertNotIn(f'"{k}"', txt.lower())
+        finally:
+            srv.close()
+
+    def test_faden_takt_und_abruf_weckt_aus_leerlauf(self):
+        n = []
+        p = a.Precheck([("/api/now", lambda: n.append(1) or {})], interval=3600)
+        stop = threading.Event()
+        th = threading.Thread(target=p.loop, args=(stop,), kwargs={"first_wait": 0, "step": 0.05}, daemon=True)
+        th.start()
+        try:
+            for _ in range(100):
+                if n:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(n), 1)                 # erste Runde, dann wartet der Faden 3600 s
+            time.sleep(0.2)
+            self.assertEqual(len(n), 1)
+            p.started -= 4000                           # 30 Min. ohne Abruf
+            self.assertTrue(p.reply()["idle"])
+            for _ in range(100):
+                if len(n) >= 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(n), 2)                 # Abruf im Leerlauf: sofort eine frische Runde
+            self.assertFalse(p.reply()["idle"])
+        finally:
+            stop.set()
+            th.join(2)
+        self.assertFalse(th.is_alive())
+
+    def test_gleichzeitig_abrufen_und_rechnen(self):
+        p = a.Precheck([("/api/now", lambda: {"v": list(range(50))})], interval=60)
+        errs = []
+
+        def lesen():
+            try:
+                for _ in range(200):
+                    p.reply()
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+        ts = [threading.Thread(target=lesen) for _ in range(4)] + [threading.Thread(target=lambda: [p.run_once() for _ in range(50)])]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(errs, [])
+        self.assertTrue(p.reply()["parts"]["/api/now"]["ok"])
+
+
+class Precheck122ReviewTest(unittest.TestCase):
+    """1.22 Review-Befunde 3, 4, 8: «Aufräumen» gemerkt und ohne Warten auf die Index-Sperre, «Heute»-Zählung je Aufruf,
+    Pause nach 24 h ohne Abruf."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def _index(self):
+        root = os.path.join(self.d, "root")
+        os.makedirs(os.path.join(root, "Media/Downloads"))
+        wfile(os.path.join(root, "Media/Downloads/a.mkv"), "wb", b"x" * 10)
+        ix = a.FileIndex(os.path.join(self.d, "i.db"), root=root, exclude=set())
+        ix.build()
+        return ix
+
+    def _set_last(self, ix, v):
+        with ix.lock:
+            ix.db.execute("INSERT OR REPLACE INTO meta VALUES ('last', ?)", (str(v),))
+            ix.db.commit()
+
+    def test_cleanup_bei_gleichem_index_nicht_neu_gerechnet(self):
+        ix = self._index()
+        t = [1000.0]
+        memo = a.CleanupMemo(ix, clock=lambda: t[0])
+        first = memo()
+        self.assertEqual(first, a.cleanup_reply(ix))           # dieselbe Funktion wie /api/files/cleanup
+        t[0] += 899
+        self.assertEqual(memo(), first)
+        self.assertEqual(memo.computed, 1)                      # Index gleich, unter 15 Min.: nicht neu gerechnet
+        self._set_last(ix, ix.last_key() + 5)                   # neuer Index-Lauf
+        memo()
+        self.assertEqual(memo.computed, 2)
+        t[0] += 900                                             # 15 Min. vorbei: auch ohne neuen Index neu
+        memo()
+        self.assertEqual(memo.computed, 3)
+
+    def test_cleanup_letzter_teil_und_gemerkt_ueber_runden(self):
+        ix = self._index()
+        parts = a.precheck_parts(a.Store(":memory:"), lambda: {}, index=ix)
+        self.assertEqual(parts()[-1][0], "/api/files/cleanup")
+        self.assertIs(parts()[-1][1], parts()[-1][1])           # ein Gedächtnis für alle Runden
+        memo = parts()[-1][1]
+        p = a.Precheck(parts, interval=60)
+        p.run_once()
+        p.run_once()
+        self.assertEqual(memo.computed, 1)
+
+    def test_belegte_sperre_blockiert_runde_nicht(self):
+        ix = self._index()
+        memo = a.CleanupMemo(ix, lock_timeout=0.05)
+        p = a.Precheck([("/api/now", lambda: {"cpu": 1}), ("/api/files/cleanup", memo)], interval=60)
+        with ix.lock:                                           # Index-Bau oder Suche hält die Sperre
+            t0 = time.monotonic()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                snap = p.run_once()
+            self.assertLess(time.monotonic() - t0, 0.9)
+        self.assertEqual(out.getvalue(), "")                    # kein Fehler im Log
+        self.assertEqual(snap["parts"]["/api/files/cleanup"]["ok"], False)
+        self.assertEqual(snap["parts"]["/api/files/cleanup"]["error"], "Index beschäftigt")
+        self.assertTrue(snap["parts"]["/api/now"]["ok"])
+        good = p.run_once()["parts"]["/api/files/cleanup"]       # Sperre frei: gerechnet
+        self.assertTrue(good["ok"])
+        with ix.lock:                                           # wieder belegt: gemerkter Stand
+            again = p.run_once()["parts"]["/api/files/cleanup"]
+        self.assertEqual((again["ok"], again["data"]), (True, good["data"]))
+        with self.assertRaises(a.IndexBusy):                    # zu alt und belegt: Fehler
+            memo.memo = (memo.memo[0], memo.memo[1] - 901, memo.memo[2])
+            with ix.lock:
+                memo()
+        self.assertEqual(a.cleanup_reply(ix), {"folders": ix.cleanup(30)})   # Endpunkt wartet wie bisher
+
+    def _today_sab(self):
+        root = os.path.join(self.d, "files")
+        sab = os.path.join(root, "appdata", "sabnzbd", "admin")
+        os.makedirs(sab)
+        db = a.sqlite3.connect(f"{sab}/history1.db")
+        db.execute("CREATE TABLE history (completed INTEGER, name TEXT, category TEXT, status TEXT, bytes INTEGER, fail_message TEXT)")
+        now = int(time.time())
+        rows = [(now - 3600, f"neu{i}", "tv", "Completed", 1000, "") for i in range(2)]
+        rows += [(now - 3 * 86400, f"alt{i}", "tv", "Completed", 1000, "") for i in range(5)]
+        rows += [(now - 3 * 86400, "kaputt", "tv", "Failed", 0, "x")]
+        db.executemany("INSERT INTO history VALUES (?,?,?,?,?,?)", rows)
+        db.commit()
+        db.close()
+        return a.Today(a.Store(":memory:"), files_root=root, docker_dir=os.path.join(self.d, "dk"))
+
+    def test_heute_24_und_168_eigene_zaehlung(self):
+        t = self._today_sab()
+        inner = []
+        orig = t.containers
+
+        def dazwischen(since):                                  # während «24 h» rechnet jemand «168 h» (HTTP-Faden)
+            if not inner:
+                inner.append(None)
+                inner[0] = t.collect(168)
+            return orig(since)
+        with patch.object(t, "containers", dazwischen):
+            day = t.collect(24)
+        self.assertEqual((day["summary"]["downloads"], day["summary"]["failed"]), (2, 0))
+        self.assertEqual((inner[0]["summary"]["downloads"], inner[0]["summary"]["failed"]), (7, 1))
+
+    def test_heute_parallel(self):
+        t = self._today_sab()
+        errs = []
+
+        def run(h, want):
+            try:
+                for _ in range(15):
+                    s = t.collect(h)["summary"]
+                    if (s["downloads"], s["failed"]) != want:
+                        errs.append((h, s["downloads"], s["failed"]))
+            except Exception as e:  # noqa: BLE001
+                errs.append(e)
+        ts = [threading.Thread(target=run, args=(24, (2, 0))) for _ in range(3)]
+        ts += [threading.Thread(target=run, args=(168, (7, 1))) for _ in range(3)]
+        for th in ts:
+            th.start()
+        for th in ts:
+            th.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual([x["title"] for x in t.downloads(0)][:1], ["Heruntergeladen: neu0"])  # alte Form bleibt (Liste)
+
+    def test_pause_nach_24h_und_aufwachen(self):
+        t = [1000.0]
+        p = a.Precheck([("/api/now", lambda: {"x": 1})], interval=60, clock=lambda: t[0])
+        p.run_once()
+        t[0] += 86399
+        self.assertFalse(p.paused())
+        self.assertEqual(p.next_wait(), 300)                    # noch Leerlauf
+        t[0] += 1
+        self.assertTrue(p.paused())
+        r = p.reply()                                           # weckt: wie vor der ersten Runde, gleich eine Runde
+        self.assertEqual((r["at"], r["parts"], r["idle"]), (None, {}, True))
+        self.assertTrue(p.kick.is_set())
+        self.assertFalse(p.paused())
+        self.assertEqual(p.next_wait(), 60)
+        p.run_once()
+        self.assertTrue(p.reply()["parts"]["/api/now"]["ok"])
+
+    def test_faden_pausiert_und_abruf_weckt(self):
+        n = []
+        p = a.Precheck([("/api/now", lambda: n.append(1) or {"n": len(n)})], interval=15)
+        p.started -= 90000                                      # 24 h ohne Abruf
+        stop = threading.Event()
+        th = threading.Thread(target=p.loop, args=(stop,), kwargs={"first_wait": 0, "step": 0.05}, daemon=True)
+        th.start()
+        try:
+            for _ in range(100):
+                if n:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(n), 1)
+            time.sleep(0.3)
+            self.assertEqual(len(n), 1)                         # pausiert: keine weitere Runde
+            self.assertEqual(p.reply()["parts"], {})            # Abruf weckt
+            for _ in range(100):
+                if len(n) >= 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(n), 2)
+            self.assertTrue(p.reply()["parts"]["/api/now"]["ok"])
+        finally:
+            stop.set()
+            th.join(2)
+        self.assertFalse(th.is_alive())

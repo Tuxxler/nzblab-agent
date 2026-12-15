@@ -179,16 +179,31 @@ class DocsTest(unittest.TestCase):
 
     def test_api_stufe_in_readme_ist_die_des_codes(self):
         for fn, text in self.readmes.items():
-            found = re.findall(r"API[- ](?:level|Stufe) (\d+)", text)
+            # 1.22: ältere Stufen dürfen in der Versionsgeschichte stehen bleiben, die neuste genannte = die des Codes
+            found = [int(n) for n in re.findall(r"API[- ](?:level|Stufe) (\d+)", text)]
             self.assertTrue(found, "%s nennt die aktuelle API-Stufe nicht" % fn)
-            for n in found:
-                self.assertEqual(int(n), a.API_LEVEL, "%s: API-Stufe %s, Code %s" % (fn, n, a.API_LEVEL))
+            self.assertEqual(max(found), a.API_LEVEL, "%s: API-Stufe %s, Code %s" % (fn, max(found), a.API_LEVEL))
 
     def test_beide_readme_haben_den_abschnitt_eigene_ordner(self):
         self.assertIn("## Own folders", self.readmes["README.md"])
         self.assertIn("## Eigene Ordner", self.readmes["README.de.md"])
         for fn, text in self.readmes.items():
             self.assertIn("/api/layout", text)
+
+
+    def test_vorpruefung_122_in_vorlagen_und_readme(self):
+        """1.22: NZBLAB_PRECHECK in jeder Vorlage (Unraid mit Standard 60), /api/snapshot und Abschnitt in beiden README."""
+        for t in TEMPLATES:
+            self.assertIn("NZBLAB_PRECHECK", read(t), t)
+        self.assertRegex(read("unraid/nzblab-agent.xml"), r'Target="NZBLAB_PRECHECK" Default="60"[^>]*>60</Config>')
+        self.assertIn("1.22.0:", read("unraid/nzblab-agent.xml"))
+        self.assertIn("### Ab 1.22", self.readmes["README.de.md"])
+        self.assertIn("### From 1.22", self.readmes["README.md"])
+        for fn, text in self.readmes.items():
+            self.assertIn("GET /api/snapshot", text, fn)
+            for k in ("enabled", "interval_s", "age_s", "duration_ms", "/api/today?hours=24", "precheck_s"):
+                self.assertIn(k, text, (fn, k))
+        self.assertEqual(a.PRECHECK_DEFAULT_S, 60)
 
 
 if __name__ == "__main__":

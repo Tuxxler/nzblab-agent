@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.21.0"
+VERSION = "1.22.0"
 
 
 def env_num(name, default, kind=int):
@@ -94,6 +94,9 @@ def files_exclude_default(platform):
     """1.21: Ausschluss-Liste des Datei-Index je Plattform (Menge), Unbekannt wie Unraid."""
     txt = FILES_EXCLUDE_DEFAULTS.get(platform, FILES_EXCLUDE_DEFAULTS["unraid"])
     return {x.strip() for x in txt.split(",") if x.strip()}
+
+
+INDEX_FMT = 2      # 1.21.1: Stand des Datei-Index; ältere (ohne «fmt») werden beim Start bereinigt und neu gebaut
 
 
 def top_excluded(name, exclude):
@@ -1935,6 +1938,10 @@ class CalcError(Exception):
     """Bestand oder Duplikat-Kandidaten liessen sich nicht berechnen (die Anfrage meldet HTTP 500 mit klarem Text)."""
 
 
+class IndexBusy(Exception):
+    """1.22 (Review): Index-Sperre belegt (Index-Bau, Suche); die Vorprüfung wartet nicht darauf."""
+
+
 class FileIndex:
     """Alle Ordner und Dateien der Freigaben in SQLite, damit die App sofort über alles suchen kann.
     Läuft auf dem NAS selbst (lokal statt über SMB, darum schnell) und hört nicht auf, wenn das Handy die App schliesst.
@@ -1965,6 +1972,50 @@ class FileIndex:
         self._build_guard = threading.Lock()  # ab 1.16.1 (Audit Restteile): nie zwei Index-Läufe gleichzeitig
         self.alias = {}                     # ab 1.20.10: exklusive Freigaben {Name: Ordner auf dem Pool}, je Index-Lauf neu
         self.pools_missing = None           # ab 1.20.11: von _shares gesetzt; None = noch nie nachgesehen
+        self._upgrade_fmt()
+
+    def _upgrade_fmt(self):
+        """1.21.1 (Nach-Review): ein Index aus 1.21.0 oder älter kann Einträge unter App-Ordnern tiefer als ganz oben enthalten
+        (Linux /host/fs/data/appdata: .env, Schlüssel). Beim Start: diese Einträge sofort aus files, dirsize, hashes und inv_prev
+        löschen (Suche, Duplikate, Speicher-Analyse liefern sie nie mehr aus) und den Index als fällig markieren (has_sizes=False
+        → files_due sofort, kein precompute auf dem alten Stand). Geht das Bestimmen schief: alter Index ganz leeren. Den Stand
+        (meta «fmt» = INDEX_FMT) schreibt erst ein fertiger Lauf."""
+        if int(self.meta("fmt", "0") or 0) >= INDEX_FMT:
+            return
+        with self.lock:
+            has_rows = self.db.execute("SELECT 1 FROM files LIMIT 1").fetchone() is not None
+        if not has_rows:
+            return
+        try:
+            prefixes = self._app_prefixes()
+        except Exception as e:  # noqa: BLE001
+            print(f"Datei-Index: App-Ordner nicht bestimmbar ({type(e).__name__}), alter Index wird geleert", flush=True)
+            prefixes = None
+        with self.lock:
+            tables = [t for t in ("files", "dirsize", "hashes", "inv_prev")
+                      if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()]
+            for t in tables:
+                if prefixes is None:
+                    self.db.execute(f"DELETE FROM {t}")
+                    continue
+                for pre in prefixes:
+                    like = pre.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+                    self.db.execute(f"DELETE FROM {t} WHERE p=? OR p LIKE ? ESCAPE '\\'", (pre, like))
+            self.db.commit()
+        self.has_sizes = False
+        print("Datei-Index: älterer Index, App-Ordner entfernt; wird jetzt neu aufgebaut", flush=True)
+
+    def _app_prefixes(self):
+        """1.21.1: App-Ordner (Regeln wie im Lauf: DISCOVER_ROOTS immer, Funde der Standardsuche nur unter einem App-Namen) als
+        Pfade relativ zum Index; ganz oben ausgeschlossene Namen sind ohnehin nie im Index."""
+        env, std = app_dir_paths()
+        names = app_dir_skip_names()
+        out = set()
+        for path in env + [x for x in std if os.path.basename(x).lower() in names]:
+            for p, r in ((path, self.root), (os.path.realpath(path), os.path.realpath(self.root))):
+                if _path_in(p, r) and os.path.normpath(p) != os.path.normpath(r):
+                    out.add(os.path.relpath(p, r))
+        return sorted(out)
 
     def available(self):
         return os.path.isdir(self.root)
@@ -2047,6 +2098,9 @@ class FileIndex:
             batch = []
             sizes = {}   # Ordner (relativ, "" = alles) -> [Bytes, Dateien], aufsummiert über alle Unterordner
             alias = self._shares()
+            # 1.21.1 (Review): App-Ordner in jeder Ebene auslassen (Linux /host/fs/data/appdata, DISCOVER_ROOTS …), nicht nur oben
+            skip_env, skip_std = app_dir_ids()
+            skip_names = app_dir_skip_names()
             stack = [""]
             while stack:
                 rel = stack.pop()
@@ -2075,6 +2129,9 @@ class FileIndex:
                             # exklusive Freigabe: als Ordner zählen, Werte vom Ziel auf dem Pool
                             is_dir, st = True, os.stat(alias[name])
                     except OSError:
+                        continue
+                    if is_dir and ((st.st_dev, st.st_ino) in skip_env
+                                   or ((st.st_dev, st.st_ino) in skip_std and name.lower() in skip_names)):
                         continue
                     batch.append((p, name, 1 if is_dir else 0, 0 if is_dir else st.st_size, int(st.st_mtime)))
                     if is_dir:
@@ -2144,7 +2201,8 @@ class FileIndex:
                 self.db.execute("CREATE INDEX IF NOT EXISTS dirsize_parent ON dirsize (parent)")
                 self.has_sizes = True
                 for k, v in (("last", int(time.time())), ("duration", int(time.time() - started)),
-                             ("dirs", self.state["dirs"]), ("files", self.state["files"]), ("small_streak", 0), ("small_last", 0)):
+                             ("dirs", self.state["dirs"]), ("files", self.state["files"]), ("small_streak", 0), ("small_last", 0),
+                             ("fmt", INDEX_FMT)):     # 1.21.1: Stand des Index (App-Ordner in jeder Ebene ausgelassen)
                     self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k, str(v)))
                 self.db.commit()
         except Exception as e:  # noqa: BLE001 (Fehler melden statt den Agenten zu stoppen)
@@ -2279,12 +2337,29 @@ class FileIndex:
     # Ordner, die sich von selbst füllen und gerne vergessen gehen (Name, auf Ebene 1 oder 2 der Freigaben)
     CLEANUP_NAMES = {"downloads", "complete", "completed", "incomplete", "_papierkorb", "papierkorb", ".recycle.bin", "trash", "eingang"}
 
-    def cleanup(self, old_days=30):
-        """Je Ordner aus CLEANUP_NAMES: Grösse, Anzahl Dateien, wie viel davon älter als [old_days] Tage, älteste Datei."""
+    def _lock_or_busy(self, lock_timeout):
+        """1.22 (Review): Index-Sperre holen; mit [lock_timeout] höchstens so lange warten, sonst IndexBusy."""
+        if lock_timeout is None:
+            self.lock.acquire()
+        elif not self.lock.acquire(timeout=max(0.0, float(lock_timeout))):
+            raise IndexBusy("Index beschäftigt")
+
+    def last_key(self, lock_timeout=None):
+        """Zeitpunkt des letzten Index-Laufs (meta «last»); mit [lock_timeout] wie bei cleanup."""
+        self._lock_or_busy(lock_timeout)
+        try:
+            return self._index_key_locked()[0]
+        finally:
+            self.lock.release()
+
+    def cleanup(self, old_days=30, lock_timeout=None):
+        """Je Ordner aus CLEANUP_NAMES: Grösse, Anzahl Dateien, wie viel davon älter als [old_days] Tage, älteste Datei.
+        [lock_timeout] (ab 1.22, Vorprüfung): Sperre höchstens so viele Sekunden abwarten, sonst IndexBusy; None = warten."""
         old_days = max(0, min(int(old_days), 36500))
         cutoff = int(time.time()) - old_days * 86400
         out = []
-        with self.lock:
+        self._lock_or_busy(lock_timeout)
+        try:
             dirs = [r[0] for r in self.db.execute("SELECT p FROM files WHERE dir=1").fetchall()
                     if r[0].count("/") <= 1 and r[0].rsplit("/", 1)[-1].lower() in self.CLEANUP_NAMES]
             for d in dirs:
@@ -2293,6 +2368,8 @@ class FileIndex:
                     "SELECT COALESCE(SUM(size),0), COUNT(*), COALESCE(SUM(CASE WHEN mtime < ? THEN size ELSE 0 END),0), MIN(mtime) "
                     "FROM files WHERE dir=0 AND p LIKE ? ESCAPE '\\'", (cutoff, like)).fetchone()
                 out.append({"path": d, "size": size, "files": files, "old_size": old, "oldest": oldest or 0, "old_days": old_days})
+        finally:
+            self.lock.release()
         return sorted(out, key=lambda x: -x["size"])
 
     def search(self, q, limit=200):
@@ -5374,10 +5451,14 @@ class Today:
         return out
 
     def downloads(self, since):
-        self.dl_counts = {}
+        return self.downloads_counted(since)[0]
+
+    def downloads_counted(self, since):
+        """Downloads seit [since] und Zählung je Status, beides lokal zurück (1.22, Review: kein gemeinsames Feld mehr;
+        Vorprüfung mit 24 h und App mit 168 h liefen gleichzeitig und lasen die Zählung des anderen)."""
         path = self.sab_db()
         if not path:
-            return []
+            return [], {}
         try:
             # Nur lesen, aber ohne «immutable»: SABnzbd schreibt laufend hinein, sonst wären die Werte veraltet
             # Review 1.20.12: Pfad für die URI maskieren («?», «#», «%» im Ordnernamen)
@@ -5385,11 +5466,11 @@ class Today:
             rows = db.execute("SELECT completed, name, category, status, bytes, fail_message FROM history "
                               "WHERE completed >= ? ORDER BY completed DESC LIMIT 200", (since,)).fetchall()
             # Zählen ohne Grenze (bei vielen Downloads pro Woche waren es sonst höchstens 200)
-            self.dl_counts = dict(db.execute("SELECT LOWER(status), COUNT(*) FROM history WHERE completed >= ? GROUP BY LOWER(status)",
+            counts = dict(db.execute("SELECT LOWER(status), COUNT(*) FROM history WHERE completed >= ? GROUP BY LOWER(status)",
                                              (since,)).fetchall())
             db.close()
         except sqlite3.Error:
-            return []
+            return [], {}
         out = []
         for t, name, cat, status, size, fail in rows:
             ok = (status or "").lower() == "completed"
@@ -5398,7 +5479,7 @@ class Today:
             out.append({"t": int(t or 0), "kind": "download", "level": "info" if ok else "err",
                         "title": ("Heruntergeladen: " if ok else "Download fehlgeschlagen: ") + (name or "?"),
                         "text": " · ".join(x for x in (cat if cat and cat != "*" else "", size_txt if ok else (fail or "ohne Grund")) if x)})
-        return out
+        return out, counts
 
     def containers(self, since):
         out = []
@@ -5485,10 +5566,13 @@ class Today:
 
     def collect(self, hours=24):
         since = int(time.time()) - hours * 3600
-        items = []
-        for part in (self.notifications, self.downloads, self.containers, self.syslog):
+        items, counts = [], {}
+        for part in (self.notifications, self.downloads_counted, self.containers, self.syslog):
             try:
-                items += part(since)
+                got = part(since)
+                if part == self.downloads_counted:
+                    got, counts = got
+                items += got
             except Exception as e:   # eine Quelle darf die anderen nicht mitreissen
                 print("Heute:", part.__name__, e, flush=True)
         items += self.store.events(since)
@@ -5504,7 +5588,6 @@ class Today:
                           "text": ", ".join(e["title"][:-len(" gestartet")] for e in starts)})
         items.sort(key=lambda e: -e["t"])
         dl = [e for e in items if e["kind"] == "download"]
-        counts = getattr(self, "dl_counts", None) or {}
         grades = [self.grade(e) for e in items]
         failed = counts.get("failed", sum(1 for e in dl if e["level"] == "err"))
         # Fehlgeschlagene Downloads stehen schon unter «failed», nicht nochmals als Fehler zählen
@@ -5535,7 +5618,39 @@ class Today:
 # ---------------------------------------------------------------- Ab 1.15.0: Neustarts, Plattentemperaturen, Netz, SMART,
 # Backups, RAID, Log-Auszüge. Alles nur lesen; was Geräte oder Logs braucht, ist freiwillig (Umgebungsvariable + Compose-Block).
 
-API_LEVEL = 18              # steigt mit jeder Agent-Version, die neue Endpunkte bringt; die App vergleicht mit ihrem Minimum
+API_LEVEL = 19              # steigt mit jeder Agent-Version, die neue Endpunkte bringt; die App vergleicht mit ihrem Minimum
+
+
+
+# Ab 1.22: Vorprüfung («Agent rechnet vor»). NZBLAB_PRECHECK = Takt in Sekunden (15–3600), 0 = aus; leer = Standard 60.
+PRECHECK_DEFAULT_S = 60
+PRECHECK_MIN_S, PRECHECK_MAX_S = 15, 3600
+PRECHECK_FIRST_S = 10           # erste Runde so viele Sekunden nach dem Start
+PRECHECK_IDLE_AFTER_S = 1800    # 30 Min. kein /api/snapshot → Leerlauf-Takt
+PRECHECK_IDLE_S = 300
+PRECHECK_PAUSE_AFTER_S = 86400  # 1.22 (Review): 24 h kein /api/snapshot → Vorprüfung ganz pausiert, bis die App wieder fragt
+PRECHECK_CLEANUP_MAX_AGE_S = 900  # «Aufräumen» höchstens 15 Min. gemerkt, auch wenn der Index gleich bleibt
+PRECHECK_LOCK_WAIT_S = 1.0      # so lange wartet die Vorprüfung höchstens auf die Index-Sperre
+
+
+def parse_precheck(raw):
+    """(Sekunden, Hinweis). Leer → Standard; 0 → aus; 15–3600 → so; sonst Standard und ein Hinweis fürs Log (kein Absturz)."""
+    raw = str(raw if raw is not None else "").strip()
+    if not raw:
+        return PRECHECK_DEFAULT_S, ""
+    try:
+        v = int(raw)
+    except ValueError:
+        v = None
+    if v == 0:
+        return 0, ""
+    if v is not None and PRECHECK_MIN_S <= v <= PRECHECK_MAX_S:
+        return v, ""
+    return PRECHECK_DEFAULT_S, (f"NZBLAB_PRECHECK «{raw[:20]}» ungültig (0 = aus oder {PRECHECK_MIN_S}–{PRECHECK_MAX_S} Sekunden): "
+                                f"nehme {PRECHECK_DEFAULT_S}. / invalid, using {PRECHECK_DEFAULT_S}.")
+
+
+PRECHECK_S, PRECHECK_NOTE = parse_precheck(os.environ.get("NZBLAB_PRECHECK"))
 
 
 def _env_int(name, default, lo, hi):
@@ -5719,6 +5834,8 @@ def _search_std(root, hm_get):
                 reasons.append((loc["state"], loc["pool"]))
                 if loc["state"] == "pool_missing" and is_appdata:
                     out["appdata_pool"] = out["appdata_pool"] or loc["pool"]
+        if how == "fs":
+            _search_fs_nested(base, add, reasons)
         if how == "files" and "appdata" not in found_names:
             # gar nicht da: eigenes Dataset /mnt/<Pool>/<Name> auf dem Host (ohne Verweis, ZFS) nennt den Pool (wie share_location)
             have = {n.lower() for n in hits}
@@ -5740,10 +5857,112 @@ def _search_std(root, hm_get):
             p = os.path.join(pdir, n)
             if os.path.isdir(p) and _under(p, HOST_MNT):
                 add(p, "pool")
-    # 4. TrueNAS-Katalog-Apps
-    if os.path.isdir(HOST_IX_APPS) and not os.path.islink(HOST_IX_APPS):
+    # 4. TrueNAS-Katalog-Apps; 1.21.1 (VM-Test 12.12.): ein leerer Ordner (Vorlage eingebunden, aber keine Katalog-App) zählt
+    #    nicht, sonst hiesse es «ok» trotz fehlendem Pool
+    if _ix_apps_has_app():
         add(HOST_IX_APPS, "ix-apps")
     return out
+
+
+def _ix_apps_has_app():
+    """1.21.1: HOST_IX_APPS ist ein echter Ordner (kein Verweis) mit mindestens einem App-Ordner (sichtbar, kein Verweis). Nur
+    die erste Ebene, höchstens LIST_MAX Einträge."""
+    if not os.path.isdir(HOST_IX_APPS) or os.path.islink(HOST_IX_APPS):
+        return False
+    try:
+        with os.scandir(HOST_IX_APPS) as it:
+            for i, e in enumerate(it):
+                if i >= LIST_MAX:
+                    break
+                try:
+                    if not e.name.startswith(".") and e.is_dir(follow_symlinks=False):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+FS_NESTED_MAX = 64     # 1.21.1: höchstens so viele Ordner direkt unter /host/fs werden eine Ebene tiefer angesehen
+
+
+def app_dir_ids():
+    """1.21.1 (Review, Datenschutz): Ordner, die der Datei-Index in JEDER Ebene auslässt, als {(st_dev, st_ino)} (gleicher Ordner auch
+    über einen anderen Einhängepunkt). (env, std): env = gültige DISCOVER_ROOTS (vom Nutzer genannt, zählen immer), std = Funde der
+    Standardsuche (zählen nur, wenn der Ordner im Index auch so heisst, siehe app_dir_skip_names). Mit DISCOVER_ROOTS ersetzt die
+    Variable die Suche auch hier (wie in locate_apps; Ausweg für einen normalen Ordner «docker»), FILES_EXCLUDE gilt weiter.
+    Fehler: leere Mengen, Index läuft weiter."""
+    def ids(paths):
+        out = set()
+        for r in paths:
+            try:
+                st = os.stat(r)
+                out.add((st.st_dev, st.st_ino))
+            except OSError:
+                continue
+        return out
+    try:
+        env, std = app_dir_paths()
+        return ids(env), ids(std)
+    except Exception as e:  # noqa: BLE001
+        print(f"Datei-Index: App-Ordner nicht bestimmbar ({type(e).__name__})", flush=True)
+        return set(), set()
+
+
+def app_dir_paths():
+    """1.21.1: (env, std) als Pfade im Container, Regeln wie app_dir_ids (std noch ohne Namensfilter)."""
+    hm = []
+
+    def hm_get():
+        if not hm:
+            hm.append(host_mounts_cached())
+        return hm[0]
+    std = [] if DISCOVER_ROOTS else _search_std(FILES_ROOT, hm_get)["roots"]
+    return [r for r in DISCOVER_ROOTS if os.path.isdir(r)], std
+
+
+def app_dir_skip_names(platform=None):
+    """1.21.1: Namen, unter denen ein Fund der Standardsuche im Index ausgelassen wird. Unraid (und unbekannt): nur appdata, weil
+    «apps»/«docker» dort normale Freigaben sein können; sonst alle APP_DIR_NAMES_FS."""
+    plat = platform or detect_platform()
+    return {APP_DIR_NAMES[0]} if plat in ("unraid", "unknown") else {n.lower() for n in APP_DIR_NAMES_FS}
+
+
+def _search_fs_nested(base, add, reasons):
+    """1.21.1 (E6b, Echttest Debian): die Linux-Vorlage bindet z. B. /srv als /host/fs/data ein; liegt appdata auf dem Host unter
+    /srv/appdata, ist es im Container /host/fs/data/appdata. Darum auch eine Ebene unter jedem /host/fs/<Name> nach
+    APP_DIR_NAMES_FS suchen (Gross/Klein egal). Nur echte Ordner (Verweise als <Name> nie), keine versteckten, höchstens
+    FS_NESTED_MAX; ein Verweis als App-Ordner zählt nie (nach aussen: link_outside). Keine Tiefensuche."""
+    want = {n.lower() for n in APP_DIR_NAMES_FS}
+    subs = []
+    try:
+        with os.scandir(base) as it:
+            for i, e in enumerate(it):
+                if i >= LIST_MAX:
+                    break
+                if e.name.startswith(".") or e.name.lower() in want:
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        subs.append(e.name)
+                except OSError:
+                    continue
+    except OSError:
+        return
+    for sub in sorted(subs)[:FS_NESTED_MAX]:
+        sdir = os.path.join(base, sub)
+        for n in find_child_ci(sdir, APP_DIR_NAMES_FS):
+            p = os.path.join(sdir, n)
+            if os.path.islink(p):
+                # 1.21.1 (Review): eine Ebene tiefer nie einem Verweis folgen (appdata -> . oder -> ../media machte sonst einen
+                # Daten- oder Medienordner zur App-Wurzel und nähme ihn aus dem Datei-Index)
+                if not _under(p, base):
+                    reasons.append(("link_outside", ""))
+                continue
+            if not os.path.isdir(p):
+                continue
+            add(p, "fs")        # nicht in found_names: die Pool-Suche (Schritt 3) gilt nur für Namen direkt unter <root>
 
 
 def _strongest(reasons):
@@ -5761,10 +5980,11 @@ def locate_apps(root=None, mounts=None, fresh=False):
          nur noch für Zustand und Hinweis (env_missing, fehlender Pool) und für «appdata pro Container» (<FILES_ROOT>/appdata
          geht dort vor, wie ab 1.20.11 dokumentiert), nie für Funde der Dienste-Suche
       2. <root>/{appdata,apps,docker} ohne Gross/Klein (Unraid, TrueNAS, Synology), über share_dir (exklusive Unraid-Freigaben),
-         Verweise nur auf Ordner unter HOST_MNT, <root>, HOST_FS oder CACHE_ROOTS; dazu <HOST_FS>/{…,stacks,compose} (Linux)
+         Verweise nur auf Ordner unter HOST_MNT, <root>, HOST_FS oder CACHE_ROOTS; dazu <HOST_FS>/{…,stacks,compose} (Linux),
+         ab 1.21.1 auch eine Ebene tiefer (<HOST_FS>/<Name>/{…}, Linux-Vorlage /srv → /host/fs/data, _search_fs_nested)
       3. <HOST_MNT>/<Pool>/{appdata,apps,docker} für eingebundene weitere Pools (TrueNAS «fast»); Namen, die es schon unter <root>
          gibt, nicht nochmals (Unraid: /mnt/cache/appdata ist nur ein Teil von /mnt/user/appdata)
-      4. HOST_IX_APPS (TrueNAS-Katalog-Apps, nur lesend eingebunden)
+      4. HOST_IX_APPS (TrueNAS-Katalog-Apps, nur lesend eingebunden; ab 1.21.1 nur mit mindestens einem App-Ordner darin)
     Alle gefundenen Ordner zählen (gleicher Ordner nur einmal). Antwort {roots, main, state, pool, host, via, hint, env_missing}:
     - state: ok; env_missing, wenn ein Eintrag in DISCOVER_ROOTS kein Ordner ist; ohne Fund der stärkste Grund:
       pool_missing, env_missing, not_dir, link_outside, missing
@@ -5772,7 +5992,8 @@ def locate_apps(root=None, mounts=None, fresh=False):
       DISCOVER_ROOTS auch bei «ok», wenn appdata selbst auf dem fehlenden Pool liegt (wie bis 1.20.13); mit einem gültigen
       DISCOVER_ROOTS-Eintrag nie (der Nutzer hat den Ausweg schon genommen)
     - main: Ordner für «appdata pro Container»; «» ohne Fund. via: Herkunft von main (env, files, fs, pool, ix-apps)
-    - host: Host-Pfad von main aus den Einhängelisten (host_path_of, «» = unbekannt)
+    - host: Host-Pfad von main aus den Einhängelisten (host_path_of, «» = unbekannt); ab 1.21.1 bei pool_missing ohne Fund
+      /mnt/<Pool>, wenn der Host ihn so eingehängt hat
     - hint: «ix-apps», «DISCOVER_ROOTS» (auch: Linux ohne Fund), «volumeN» oder «»
     Nur lesen, keine neuen Pfade ausser HOST_IX_APPS. Ergebnis LOCATE_MEMO_S gemerkt (Tests leeren _SHARE_MEMO); [fresh] sucht
     neu (SABnzbd-Suche: läuft ohnehin höchstens alle 5 Minuten und soll dann den aktuellen Stand sehen)."""
@@ -5823,18 +6044,31 @@ def locate_apps(root=None, mounts=None, fresh=False):
     if state == "env_missing":
         hint = "DISCOVER_ROOTS"
     elif state == "missing":
-        if _host_has_ix_apps(hm_get()):
+        # 1.21.1: ist /host/ix-apps schon eingebunden (nur leer), nie «ix-apps» empfehlen (Regel 3)
+        if _host_has_ix_apps(hm_get()) and not os.path.isdir(HOST_IX_APPS):
             hint = "ix-apps"
         else:
             hint = _host_volume_missing(hm_get())
         if not hint and detect_platform() == "linux":
             hint = "DISCOVER_ROOTS"     # 1.21 C (Review B Punkt 7): unter Linux raten wir nicht, der Weg ist /host/fs oder die Variable
     host = host_path_of(main, host=hm_get()) if main else ""
+    if not host and state == "pool_missing" and pool:
+        host = _host_pool_path(pool, hm_get())      # 1.21.1: fehlender Pool ohne Fund: wenigstens /mnt/<Pool> des Hosts nennen
     res = {"roots": roots, "main": main, "state": state, "pool": pool, "host": host, "via": via, "hint": hint,
            "env_missing": env_missing}
     if mounts is None:
         _SHARE_MEMO[key] = (time.monotonic(), json.loads(json.dumps(res)))
     return res
+
+
+def _host_pool_path(pool, mounts):
+    """1.21.1: Host-Pfad /mnt/<Pool>, wenn er in der Einhängeliste des Hosts steht (sonst «», nie geraten). [pool] ist schon
+    geprüft (POOL_NAME_RE)."""
+    ms, own = mounts
+    if own or not POOL_NAME_RE.fullmatch(pool or ""):
+        return ""
+    want = "/mnt/" + pool
+    return safe_host_path(want) if any(os.path.normpath(m.get("mount", "")) == want for m in ms) else ""
 
 
 def _host_has_ix_apps(mounts):
@@ -7027,6 +7261,8 @@ def agent_features(smart=None, backups=None, log_dir=None):
     if TLS_STATE["enabled"]:                 # ab 1.20.1: nur wenn HTTPS wirklich läuft (sonst wartet die App vergeblich auf Schlüssel)
         feats.extend(["tls", "tls_bind"])
     feats.append("layout")                   # ab 1.21: /api/layout (API-Stufe 18)
+    if PRECHECK_S:
+        feats.append("snapshot")             # ab 1.22: /api/snapshot (API-Stufe 19), nur wenn die Vorprüfung läuft
     feats.append("discover")                 # ab 1.16.0: /api/discover; «discover_keys» = liefert auch API-Keys
     if DISCOVER_KEYS:
         feats.append("discover_keys")
@@ -7835,7 +8071,9 @@ INTERNAL_ERROR = "Interner Fehler, Einzelheiten im Log des Agenten. / Internal e
 
 
 def log_internal_error(where, e):
-    """Ab 1.20.2: Ausnahmetext nie an den Client (könnte Pfade, Dateiinhalt oder Schlüssel enthalten), nur geschwärzt ins Log."""
+    """Ab 1.20.2: Ausnahmetext nie an den Client (könnte Pfade, Dateiinhalt oder Schlüssel enthalten), nur geschwärzt ins Log.
+    1.21.1 (Review): «Client weg» schweigt nur in reply() und handle_error; hier landen auch Fehler AUSGEHENDER Verbindungen
+    (SABnzbd, Plex, ntfy …), die gehören weiter ins Log."""
     try:
         print(redact_log(f"Fehler in {where}: {type(e).__name__}: {e}")[:300], flush=True)
     except Exception:  # noqa: BLE001
@@ -7908,14 +8146,239 @@ class HelloLimiter:
             return 0
 
 
+def info_reply(store, index=None, array=None, lan=None, smart=None, backups=None, log_dir=None, secure=False, now=None):
+    """Ab 1.22: die eine Antwort von /api/info (Endpunkt und Vorprüfung rufen dieselbe Funktion, keine zweite Wahrheit)."""
+    now = int(now or time.time())
+    return {"version": VERSION, "hostname": nas_hostname(), "interval": INTERVAL,
+            # ab 1.20.5: True oder Grund («missing», «dir» = falsche Hostseite, «invalid»)
+            "hostname_file": hostname_state(),
+            "heat_alert": HEAT_ALERT, "push": bool(NTFY_URL), "since": store.first_t() or now,
+            # Fehlen die Host-Ordner, sagt die App, wie man sie ergänzt
+            "host_sys": HOST_SYS == "/host/sys", "host_proc": HOST_PROC == "/host/proc",
+            "files": index.available() if index else False,
+            "push": bool(ntfy_url()), "lan": lan.available() if lan else False,
+            # ab 1.18.0: ntfy nur Kritisches (false) oder auch Info-Meldungen (NZBLAB_NTFY_ALL=1)
+            "ntfy_all": NTFY_ALL,
+            # ab 1.18.0: Heimnetz-Suche bewusst ein/aus (NZBLAB_LAN, Standard aus); die App zeigt «LAN-Scan aus»
+            "lan_enabled": LAN_ON,
+            "array": array.read() is not None if array else False,
+            # ab 1.13.0: bleibt /config beim Neuerstellen erhalten? Sonst Warnung mit Lösung
+            "config_persistent": CONFIG_STATE.get("persistent") is not False,
+            "token_source": TOKEN_STATE["source"] or "unknown",
+            # ab 1.14.0: Linux-Server (os-release eingebunden, Ordner unter /host/fs)
+            "host_os": os.path.isfile(HOST_OS_RELEASE),
+            "host_fs": sorted(n for n in (os.listdir(HOST_FS) if os.path.isdir(HOST_FS) else [])
+                              if os.path.isdir(os.path.join(HOST_FS, n)))[:50],
+            "warnings": config_warnings() + privilege_warnings(),
+            # ab 1.15.0: Stand der Schnittstelle für die App (vergleicht mit ihrem Minimum; der Agent
+            # aktualisiert sich nie selbst), was eingeschaltet ist, letzter Neustart
+            "api_level": API_LEVEL, "features": agent_features(smart, backups, log_dir),
+            # ab 1.21: Plattform, selbst erkannt (unraid, truenas, synology, linux, unknown)
+            "platform": detect_platform(),
+            # ab 1.20.0: HTTPS, Fingerabdruck, Klartext an/aus, Schlüssel-Fenster
+            "tls": TLS_STATE["enabled"], "fingerprint": TLS_STATE["fingerprint"], "http": HTTP_ON,
+            "tls_failed": bool(TLS_STATE["error"] and not TLS_STATE["enabled"]),   # ab 1.20.1
+            "secure": secure, "keys": keys_state(),
+            "last_boot": (boot_now() or (None,))[0],
+            "boots_7d": len(store.boots(now - 7 * 86400)),
+            "sampling_ok": sampling_ok(),
+            # ab 1.22: Takt der Vorprüfung in Sekunden (0 = aus), siehe /api/snapshot
+            "precheck_s": PRECHECK_S}
+
+
+def raid_reply():
+    """/api/raid und Vorprüfung (ab 1.22 eine Funktion): Pools aus /proc und /sys, 30 s gemerkt."""
+    return cached("raid", raid_status, ttl=30)
+
+
+def cleanup_reply(index, days=30, lock_timeout=None):
+    """/api/files/cleanup und Vorprüfung (ab 1.22 eine Funktion). Riesige Zahlen (10^20) liessen SQLite mit OverflowError
+    abbrechen: auf 0 bis 100 Jahre begrenzen. [lock_timeout] nur für die Vorprüfung (Endpunkt wartet wie bisher)."""
+    return {"folders": index.cleanup(max(0, min(int(days), 36500)), lock_timeout=lock_timeout)}
+
+
+class CleanupMemo:
+    """
+    1.22 (Review): «Aufräumen» für die Vorprüfung. Rechnet mit derselben Funktion wie /api/files/cleanup (cleanup_reply), aber
+    nur neu, wenn sich der Index geändert hat (meta «last») oder der Stand älter als [max_age] Sekunden ist (die Grenze
+    «älter als 30 Tage» wandert mit der Zeit). Die Index-Sperre wird höchstens [lock_timeout] Sekunden abgewartet: läuft
+    gerade ein Index-Bau oder eine Suche, hält das die Runde nicht auf. Belegt → der gemerkte Stand, solange er nicht zu alt
+    ist (der Index wechselt nur am Ende eines Laufs), sonst IndexBusy («Index beschäftigt»).
+    """
+
+    def __init__(self, index, days=30, max_age=PRECHECK_CLEANUP_MAX_AGE_S, lock_timeout=PRECHECK_LOCK_WAIT_S, clock=time.monotonic):
+        self.index, self.days, self.max_age, self.lock_timeout, self.clock = index, days, max_age, lock_timeout, clock
+        self.memo = None                        # (last, Zeitpunkt, Antwort)
+        self.computed = 0                       # wie oft wirklich gerechnet (Tests)
+
+    def __call__(self):
+        now = self.clock()
+        fresh = self.memo is not None and now - self.memo[1] < self.max_age
+        try:
+            last = self.index.last_key(self.lock_timeout)
+        except IndexBusy:
+            if fresh:
+                return self.memo[2]
+            raise
+        if fresh and self.memo[0] == last:
+            return self.memo[2]
+        res = cleanup_reply(self.index, self.days, lock_timeout=self.lock_timeout)
+        self.computed += 1
+        self.memo = (last, now, res)
+        return res
+
+
+PRECHECK_PART_MAX = 2_000_000   # Bytes JSON je Teil; grösser → Fehler statt Speicher füllen
+PRECHECK_TODAY_H = 24           # wie die App «Heute» fragt (/api/today?hours=24); andere Stunden bleiben live
+
+
+def precheck_parts(store, sampler_now, index=None, array=None, lan=None, today=None, smart=None, backups=None, log_dir=None):
+    """Ab 1.22: welche Antworten die Vorprüfung rechnet, Schlüssel = genauer Pfad, wie ihn die App abruft. Jede Funktion ist
+    dieselbe wie beim Endpunkt. SMART nur aus dem Speicher (smart.current weckt keine Platte), Backups aus dem letzten Lauf."""
+    today = today or Today(store)
+    smart = smart or SmartMonitor(store, SmartHelper(), enabled=False)
+    backups = backups or BackupScanner(explicit=[], auto_roots=[], auto=False)
+    cleanup = CleanupMemo(index) if index else None   # ein Gedächtnis für alle Runden
+
+    def parts():
+        out = [("/api/info", lambda: info_reply(store, index, array, lan, smart, backups, log_dir)),
+               ("/api/now", sampler_now),
+               (f"/api/today?hours={PRECHECK_TODAY_H}", lambda: today.collect(PRECHECK_TODAY_H)),
+               ("/api/raid", raid_reply),
+               ("/api/backups", backups.get),
+               ("/api/smart", smart.current)]
+        if detect_platform() == "linux":     # Linux-Server: die Kacheln Host und Speicher
+            out += [("/api/host", lambda: cached("host", host_info)), ("/api/filesystems", lambda: cached("fs", filesystems))]
+        if cleanup:                          # 1.22 (Review): als letzter Teil, gemerkt bis sich der Index ändert
+            out.append(("/api/files/cleanup", cleanup))
+        return out
+    return parts
+
+
+class Precheck:
+    """
+    Ab 1.22 («Agent rechnet vor»): rechnet im Hintergrund die Antworten, die die App bei jeder Prüfung holt, und gibt sie in
+    einem Abruf aus (GET /api/snapshot). Erste Runde 10 s nach dem Start, dann alle [interval] Sekunden; holt 30 Min. lang
+    niemand den Stand ab, nur noch alle 300 s (Leerlauf), beim nächsten Abruf sofort eine Runde und wieder der normale Takt.
+    Holt 24 h lang niemand den Stand ab (App gelöscht, NAS ohne App), pausiert sie ganz; der nächste Abruf weckt sie (kick).
+    Ein Fehler in einem Teil bricht die Runde nicht ab. Im Speicher bleibt nur die letzte Runde (je Teil höchstens 2 MB JSON).
+    """
+
+    def __init__(self, parts, interval=None, clock=time.monotonic, wall=time.time):
+        self.parts = parts                      # Funktion → [(Pfad, Funktion)], oder die Liste selbst
+        self.interval = PRECHECK_S if interval is None else int(interval)
+        self.clock, self.wall = clock, wall
+        self.lock, self.run_lock = threading.Lock(), threading.Lock()
+        self.last = None                        # {"at", "duration_ms", "parts"}
+        self.started = clock()
+        self.last_fetch = None
+        self.kick = threading.Event()
+
+    @property
+    def enabled(self):
+        return self.interval > 0
+
+    def _since_fetch(self, now=None):
+        now = self.clock() if now is None else now
+        with self.lock:
+            ref = self.last_fetch if self.last_fetch is not None else self.started
+        return now - ref
+
+    def idle(self, now=None):
+        return self._since_fetch(now) >= PRECHECK_IDLE_AFTER_S
+
+    def paused(self, now=None):
+        """1.22 (Review): 24 h ohne Abruf → keine Runden mehr, bis /api/snapshot wieder gefragt wird."""
+        return self._since_fetch(now) >= PRECHECK_PAUSE_AFTER_S
+
+    def next_wait(self, now=None):
+        """Sekunden bis zur nächsten Runde: Takt, im Leerlauf 300 (ein längerer eigener Takt bleibt)."""
+        return max(self.interval, PRECHECK_IDLE_S) if self.idle(now) else self.interval
+
+    def run_once(self):
+        """Eine Runde. Gibt den neuen Stand zurück (None wenn aus)."""
+        if not self.enabled:
+            return None
+        with self.run_lock:
+            t0 = self.clock()
+            res = {}
+            items = self.parts() if callable(self.parts) else self.parts
+            for name, fn in items:
+                p0 = self.clock()
+                try:
+                    # Kopie über JSON: der Stand hängt an keinem Objekt, das später jemand ändert; nicht Darstellbares fällt hier auf
+                    raw = json.dumps(fn(), ensure_ascii=False)
+                    if len(raw) > PRECHECK_PART_MAX:
+                        res[name] = {"ok": False, "ms": int((self.clock() - p0) * 1000), "error": "zu gross"}
+                        continue
+                    res[name] = {"ok": True, "ms": int((self.clock() - p0) * 1000), "data": json.loads(raw)}
+                except IndexBusy:
+                    # Index-Bau oder Suche hält die Sperre: kein Fehler fürs Log, die App holt den Teil live
+                    res[name] = {"ok": False, "ms": int((self.clock() - p0) * 1000), "error": "Index beschäftigt"}
+                except Exception as e:  # noqa: BLE001
+                    log_internal_error(f"Vorprüfung {name}", e)   # Einzelheiten nur geschwärzt ins Log
+                    res[name] = {"ok": False, "ms": int((self.clock() - p0) * 1000), "error": f"fehlgeschlagen ({type(e).__name__})"}
+            snap = {"at": int(self.wall()), "duration_ms": int((self.clock() - t0) * 1000), "parts": res}
+            with self.lock:
+                self.last = snap
+            return snap
+
+    def reply(self, secure=False):
+        """Antwort für GET /api/snapshot. Zählt als Abruf (beendet den Leerlauf)."""
+        if not self.enabled:
+            return {"enabled": False, "interval_s": 0, "parts": {}}
+        now = self.clock()
+        was_idle, was_paused = self.idle(now), self.paused(now)
+        with self.lock:
+            self.last_fetch = now
+            last = self.last
+            if was_paused:
+                self.last = None                # alter Stand von vor der Pause gilt nicht mehr
+        if was_idle:
+            self.kick.set()                     # gleich eine frische Runde, danach wieder der normale Takt
+        out = {"enabled": True, "interval_s": self.interval, "idle": was_idle, "at": None, "age_s": None, "duration_ms": None, "parts": {}}
+        if last and not was_paused:             # aus der Pause: wie vor der ersten Runde, die App holt diesmal live
+            parts = dict(last["parts"])
+            info = parts.get("/api/info")
+            if info and info.get("ok"):
+                # was je Verbindung oder Sekunde anders ist, beim Abruf einsetzen
+                parts["/api/info"] = dict(info, data=dict(info["data"], secure=secure, keys=keys_state()))
+            out.update(at=last["at"], age_s=max(0, int(self.wall() - last["at"])), duration_ms=last["duration_ms"], parts=parts)
+        return out
+
+    def loop(self, stop, first_wait=PRECHECK_FIRST_S, step=5):
+        """Hintergrund-Faden. [stop] = threading.Event."""
+        if not self.enabled:
+            return
+        if stop.wait(first_wait):
+            return
+        while not stop.is_set():
+            self.kick.clear()
+            try:
+                self.run_once()
+            except Exception as e:  # noqa: BLE001
+                log_internal_error("Vorprüfung", e)
+            deadline = None if self.paused() else self.clock() + self.next_wait()
+            while not stop.is_set():
+                if deadline is None:            # pausiert: nur noch auf einen Abruf (kick) warten
+                    if self.kick.wait(step):
+                        break
+                    continue
+                rem = deadline - self.clock()
+                if rem <= 0 or self.kick.wait(min(rem, step)):
+                    break
+
+
 def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, today=None, crashes=None, smart=None, backups=None,
-                 limiter=None, log_dir=None, discover=None, hello_limiter=None):
+                 limiter=None, log_dir=None, discover=None, hello_limiter=None, precheck=None):
     limiter = limiter or AuthLimiter()       # je Server eine eigene Token-Bremse (Tests starten viele Server)
     hello_limiter = hello_limiter or HelloLimiter()
     discover = discover or Discover()        # je Server eine eigene Bremse für /api/discover
     smart = smart or SmartMonitor(store, SmartHelper(), enabled=False)
     backups = backups or BackupScanner(explicit=[], auto_roots=[], auto=False)
     rotate_limiter = HelloLimiter(max_calls=5)    # ab 1.20.0: Token erneuern höchstens 5 pro Minute und Absender
+    # ab 1.22: Vorprüfung; ohne eigene (Tests) eine ohne Faden, die erst nach run_once etwas liefert
+    precheck = precheck or Precheck(precheck_parts(store, sampler_now, index, array, lan, today, smart, backups, log_dir))
 
     class H(BaseHTTPRequestHandler):
         # Lese-Timeout je Verbindung: halbe Anfragen (Slowloris) oder eine zu grosse Content-Length halten sonst einen
@@ -8027,13 +8490,18 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
         def reply(self, code, obj, headers=None):
             # «replace»: ein einzelnes Ersatzzeichen (\ud800) aus einem Bericht darf die Antwort nicht abbrechen
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            for k, v in dict(API_HEADERS, **(headers or {})).items():
-                self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in dict(API_HEADERS, **(headers or {})).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+            except CLIENT_GONE:
+                # 1.21.1 (A1, Echttest): App hat die Anfrage abgebrochen (Seitenwechsel). Still beenden, kein reply(500) auf den
+                # toten Socket und kein Traceback im Log
+                self.close_connection = True
 
         def body_too_big(self, limit=MAX_BODY):
             """Ab 1.15.0: Anfragen über 64 KiB (Content-Length) gleich mit 413 abweisen und die Verbindung schliessen."""
@@ -8157,7 +8625,7 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
                 if u.path == "/api/backups":
                     return self.reply(200, backups.get())
                 if u.path == "/api/raid":
-                    return self.reply(200, cached("raid", raid_status, ttl=30))
+                    return self.reply(200, raid_reply())
                 if u.path == "/api/logs":
                     if not LOGS_ON:
                         return self.reply(403, {"enabled": False, "error": "Log-Auszüge sind aus (NZBLAB_LOGS=1 und /var/log nur lesend einbinden)"})
@@ -8189,39 +8657,10 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
                     log_internal_error(u.path, e)
                     return self.reply(500, {"error": "Suche fehlgeschlagen"}, nostore)
             if u.path == "/api/info":
-                return self.reply(200, {"version": VERSION, "hostname": nas_hostname(), "interval": INTERVAL,
-                                        # ab 1.20.5: True oder Grund («missing», «dir» = falsche Hostseite, «invalid»)
-                                        "hostname_file": hostname_state(),
-                                        "heat_alert": HEAT_ALERT, "push": bool(NTFY_URL), "since": store.first_t() or now,
-                                        # Fehlen die Host-Ordner, sagt die App, wie man sie ergänzt
-                                        "host_sys": HOST_SYS == "/host/sys", "host_proc": HOST_PROC == "/host/proc",
-                                        "files": index.available() if index else False,
-                                        "push": bool(ntfy_url()), "lan": lan.available() if lan else False,
-                                        # ab 1.18.0: ntfy nur Kritisches (false) oder auch Info-Meldungen (NZBLAB_NTFY_ALL=1)
-                                        "ntfy_all": NTFY_ALL,
-                                        # ab 1.18.0: Heimnetz-Suche bewusst ein/aus (NZBLAB_LAN, Standard aus); die App zeigt «LAN-Scan aus»
-                                        "lan_enabled": LAN_ON,
-                                        "array": array.read() is not None if array else False,
-                                        # ab 1.13.0: bleibt /config beim Neuerstellen erhalten? Sonst Warnung mit Lösung
-                                        "config_persistent": CONFIG_STATE.get("persistent") is not False,
-                                        "token_source": TOKEN_STATE["source"] or "unknown",
-                                        # ab 1.14.0: Linux-Server (os-release eingebunden, Ordner unter /host/fs)
-                                        "host_os": os.path.isfile(HOST_OS_RELEASE),
-                                        "host_fs": sorted(n for n in (os.listdir(HOST_FS) if os.path.isdir(HOST_FS) else [])
-                                                          if os.path.isdir(os.path.join(HOST_FS, n)))[:50],
-                                        "warnings": config_warnings() + privilege_warnings(),
-                                        # ab 1.15.0: Stand der Schnittstelle für die App (vergleicht mit ihrem Minimum; der Agent
-                                        # aktualisiert sich nie selbst), was eingeschaltet ist, letzter Neustart
-                                        "api_level": API_LEVEL, "features": agent_features(smart, backups, log_dir),
-                                        # ab 1.21: Plattform, selbst erkannt (unraid, truenas, synology, linux, unknown)
-                                        "platform": detect_platform(),
-                                        # ab 1.20.0: HTTPS, Fingerabdruck, Klartext an/aus, Schlüssel-Fenster
-                                        "tls": TLS_STATE["enabled"], "fingerprint": TLS_STATE["fingerprint"], "http": HTTP_ON,
-                                        "tls_failed": bool(TLS_STATE["error"] and not TLS_STATE["enabled"]),   # ab 1.20.1
-                                        "secure": self.secure, "keys": keys_state(),
-                                        "last_boot": (boot_now() or (None,))[0],
-                                        "boots_7d": len(store.boots(now - 7 * 86400)),
-                                        "sampling_ok": sampling_ok()})
+                return self.reply(200, info_reply(store, index, array, lan, smart, backups, log_dir, secure=self.secure, now=now))
+            if u.path == "/api/snapshot":
+                # ab 1.22: was die Vorprüfung zuletzt gerechnet hat (mit Token wie alle Endpunkte hier)
+                return self.reply(200, precheck.reply(secure=self.secure), {"Cache-Control": "no-store"})
             if u.path == "/api/array" and array:
                 return self.reply(200, array.read() or {"state": "", "disks": []})
             if u.path == "/api/devices" and lan:
@@ -8262,8 +8701,7 @@ def make_handler(store, sampler_now, tok, index=None, array=None, lan=None, toda
             if u.path == "/api/files/status" and index:
                 return self.reply(200, index.status())
             if u.path == "/api/files/cleanup" and index:
-                # Riesige Zahlen (10^20) liessen SQLite mit OverflowError abbrechen: auf 0 bis 100 Jahre begrenzen
-                return self.reply(200, {"folders": index.cleanup(max(0, min(int(q.get("days", "30")), 36500)))})
+                return self.reply(200, cleanup_reply(index, q.get("days", "30")))
             if u.path == "/api/cache/shares":
                 return self.reply(200, CACHE_SHARES.get_async())
             if u.path == "/api/appdata":
@@ -8550,7 +8988,15 @@ def main():
     crashes = CrashStore(f"{CONFIG}/crashes")
     print(f"HTTPS {'an' if tls_ctx else 'AUS'}, Klartext-HTTP {'an (Übergangszeit; NZBLAB_HTTP=0 schaltet ihn ab)' if HTTP_ON else 'aus'}; "
           f"Schlüssel: {'nie' if not DISCOVER_KEYS else 'immer' if KEYS_ALWAYS else '30 Min. nach dem Start, nur über HTTPS'}.", flush=True)
-    make_server(BIND, PORT, make_handler(store, now_values, tok, index, array, lan, Today(store), crashes, smart, backups),
+    today = Today(store)
+    if PRECHECK_NOTE:
+        print(PRECHECK_NOTE, flush=True)
+    precheck = Precheck(precheck_parts(store, now_values, index, array, lan, today, smart, backups), PRECHECK_S)
+    if precheck.enabled:
+        threading.Thread(target=precheck.loop, args=(stop,), daemon=True).start()
+    print(f"Vorprüfung {'alle ' + str(PRECHECK_S) + ' s (GET /api/snapshot)' if PRECHECK_S else 'aus (NZBLAB_PRECHECK=0)'}.", flush=True)
+    make_server(BIND, PORT, make_handler(store, now_values, tok, index, array, lan, today, crashes, smart, backups,
+                                         precheck=precheck),
                 tls=tls_ctx, http=HTTP_ON).serve_forever()
 
 
@@ -8560,6 +9006,19 @@ PLAIN_REFUSED = (b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=u
 
 
 _REQ_T0 = threading.local()
+# 1.21.1 (A1): Client hat die Verbindung beendet (Anfrage abgebrochen, TLS ohne Anfrage zu): kein Fehler des Agenten
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError, ssl.SSLZeroReturnError)
+
+
+def client_gone(exc):
+    """1.21.1: Ist [exc] (oder seine Ursache) nur «Client weg»? Dann gehört kein Traceback ins Log."""
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, CLIENT_GONE):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
 
 
 class _DeadlineRaw(io.RawIOBase):
@@ -8635,6 +9094,13 @@ def make_server(bind, port, handler, tls=None, http=True):
         def __init__(self, *a, **kw):
             self._conns, self._conns_lock, self._total = {}, threading.Lock(), 0
             super().__init__(*a, **kw)
+
+        def handle_error(self, request, client_address):
+            """1.21.1 (A1): abgebrochene Verbindungen (BrokenPipe, ConnectionReset, TLS ohne Anfrage zu) still; alles andere wie
+            socketserver (Traceback ins Log)."""
+            if client_gone(sys.exc_info()[1]):
+                return
+            super().handle_error(request, client_address)
 
         def process_request(self, request, client_address):
             # Ab 1.16.1: höchstens MAX_CONN_PER_IP offene Verbindungen je Absender und MAX_CONN insgesamt (Slowloris:

@@ -18,6 +18,7 @@ services:
       PGID: "568"
       FILES_EXCLUDE: "ix-applications,.ix-apps,.system,appdata,apps,docker"
       CACHE_ROOTS: ""       # TrueNAS hat keinen Unraid-Cache
+      # NZBLAB_PRECHECK: "60"   # ab 1.22: Vorprüfung alle so viele Sekunden (15–3600, Standard 60), 0 = aus; die App öffnet damit schneller
       # NZBLAB_LAN: "1"     # ab 1.18.0 Standard AUS: Heimnetz-Suche (alle 30 Min ein leeres UDP-Paket an jede Adresse des /24-Netzes, Reverse-DNS, Push bei neuen Geräten)
       # NZBLAB_NTFY_ALL: "1"  # ab 1.18.0: ntfy (NTFY_URL) auch für Info-Meldungen. Standard 0 = nur Kritisches (Platte/Array/Hitze)
       # NZBLAB_HTTP: "0"              # ab 1.20.0: Klartext-HTTP abschalten, nur noch HTTPS (Standard 1: alte Apps laufen in der Übergangszeit weiter)
